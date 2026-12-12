@@ -151,11 +151,14 @@ class DumplBuilder {
         }
 
         /** Verifies a complete wire-format frame's trailing CRC-16. Pure, no allocation. */
-        fun verifyCrc16(frame: ByteArray): Boolean {
-            if (frame.size < 13) return false
-            val expected = crc16(frame, 0, frame.size - 2)
-            val stored = (frame[frame.size - 2].toInt() and 0xFF) or
-                    ((frame[frame.size - 1].toInt() and 0xFF) shl 8)
+        fun verifyCrc16(frame: ByteArray): Boolean = verifyCrc16At(frame, 0, frame.size)
+
+        /** Verifies the trailing CRC-16 of the [length]-byte frame at [offset] in [buf]. */
+        fun verifyCrc16At(buf: ByteArray, offset: Int, length: Int): Boolean {
+            if (length < 13 || offset + length > buf.size) return false
+            val expected = crc16(buf, offset, length - 2)
+            val stored = (buf[offset + length - 2].toInt() and 0xFF) or
+                    ((buf[offset + length - 1].toInt() and 0xFF) shl 8)
             return expected == stored
         }
     }

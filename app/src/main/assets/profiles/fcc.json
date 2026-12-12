@@ -1,6 +1,6 @@
 {
   "name": "FCC Universal",
-  "description": "Switches the radio from CE to FCC mode — higher power (2W vs 0.5W on 2.4GHz), more channels, more range. Works on ALL DJI aircraft models including Mini 3 non-pro (wm163), Mini 3 Pro (wm162), Mini 5 Pro (wa150), Mavic 4 Pro (wa341), and every other supported drone. The 21-frame sequence is byte-identical to the the universal DUMPL command sequence.",
+  "description": "Switches the radio from CE to FCC mode — higher power (2W vs 0.5W on 2.4GHz), more channels, more range. Intended for every DJI aircraft model; see the README for community-reported results per drone and firmware. The 21-frame sequence is byte-identical to the universal DUMPL command sequence.",
   "source": "Captured from a smart controller (/api/trial/command) and verified byte-for-byte against loopback capture on a smart controller. Universal across all 11 tested model codes (wm630, wa150, wa140, wm162, wm163, wm161, wm160, wa341, wm260, wa233, wm220).",
   "sender": 130,
   "sender_desc": "MOBILE_APP, index 4 — the phone/tablet/host app",

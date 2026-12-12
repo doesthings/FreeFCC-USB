@@ -19,26 +19,41 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Sends DUMPL command frames to a DJI RC-N1/RC-N2/RC-N3 controller over USB
- * Accessory mode (AOA) on the TOP USB port — matching the DJI controller's expected protocol.
+ * A USB link to a DJI controller or aircraft that carries DUML frames.
  *
- * The connection flow replicates the DJI controller exactly:
- * 1. UsbManager.openAccessory() → ParcelFileDescriptor
- * 2. Start dedicated TX thread (LinkedBlockingQueue, 3ms inter-frame delay)
- * 3. Send bootstrap handshake (2 frames: CONN_BOOTSTRAP_3100 + CONN_BOOTSTRAP_0000)
- * 4. Send RCLink keepalive frames every 2.5s (keep the session alive)
- * 5. Send DUMPL frames wrapped in RCLink envelope: [55 CC 49 57 len_le32 DUMPL...]
- *
- * The RCLink envelope is critical — bare DUMPL frames (just 0x55...) are rejected
- * by the RC-N1's AOA parser. The envelope adds an 8-byte header with magic 0x55 0xCC
- * and route bytes 0x49 0x57 ("IW") before the DUMPL frame payload.
+ * Two implementations:
+ * - [AccessoryTransport]: phone plugged into the RC-N1/N2/N3 TOP port. The RC
+ *   is the USB host and the phone is an Android Open Accessory (AOA). Every
+ *   DUML frame travels inside an RCLink envelope, see [wrapRclink].
+ * - [VcomTransport]: phone plugged straight into the aircraft's USB-C port.
+ *   The phone is the USB host and bare DUML frames go over a bulk endpoint.
  */
 interface DumplTransport {
-    fun open(): Boolean
-    fun write(frame: ByteArray): Boolean
-    fun read(buffer: ByteArray, length: Int, timeoutMs: Int): Int
-    fun close()
     val name: String
+
+    /** Human-readable USB details (vendor, model, version) for diagnostic reports. */
+    val details: String
+
+    /** Called on the reader thread for every valid frame received. */
+    var rxListener: ((DumlPacket) -> Unit)?
+
+    /**
+     * Called once if the link dies on its own (cable pulled, controller off,
+     * another app took the port). Not called after [close].
+     */
+    var onClosed: (() -> Unit)?
+
+    val isOpen: Boolean
+
+    fun open(): Boolean
+
+    /** Writes bytes exactly as given — callers handle any envelope. */
+    fun write(frame: ByteArray): Boolean
+
+    /** Writes one bare DUML frame, adding whatever envelope this link needs. */
+    fun send(dumlFrame: ByteArray): Boolean
+
+    fun close()
 }
 
 /**
@@ -86,76 +101,62 @@ class AccessoryTransport private constructor(
     private val inputStream: FileInputStream,
     private val outputStream: FileOutputStream,
     private val pfd: ParcelFileDescriptor,
-    override val name: String
+    override val name: String,
+    override val details: String
 ) : DumplTransport {
 
     private val queue = LinkedBlockingQueue<ByteArray>()
     private val running = AtomicBoolean(false)
+    private val closedByUs = AtomicBoolean(false)
+    private val closeNotified = AtomicBoolean(false)
     private var txThread: Thread? = null
     private var rxThread: Thread? = null
     private var keepaliveThread: Thread? = null
 
     @Volatile
-    private var lastRoute: ByteArray = byteArrayOf(0x49, 0x57)
+    private var lastRoute: ByteArray = DEFAULT_ROUTE
 
-    /** Optional listener for received DUML frames — used for diagnostics. */
-    var rxListener: ((ByteArray) -> Unit)? = null
-
-    /** Aircraft serial extracted from telemetry. Empty until detected. */
     @Volatile
-    var detectedSerial: String = ""
-        private set
+    override var rxListener: ((DumlPacket) -> Unit)? = null
 
-    private val serialPattern = Regex("1581[0-9A-Z]{12,18}")
-    private val modelPattern = Regex("W[AM][0-9]{3}")
-    private val rxBuffer = StringBuilder()
+    @Volatile
+    override var onClosed: (() -> Unit)? = null
+
+    override val isOpen: Boolean get() = running.get()
 
     override fun open(): Boolean {
         if (running.compareAndSet(false, true)) {
-            // Start RX drain thread — continuously reads from the USB input
-            // stream to prevent the pipe from filling up and stalling writes.
-            // Also extracts route bytes from received RCLink envelopes so we
-            // can echo them back (the controller may change route mid-session).
+            // RX drain thread — continuously reads from the USB input stream so
+            // the pipe never fills up and stalls writes. Frames are reassembled
+            // across reads for diagnostics, and the route bytes are tracked so
+            // we can echo them back (the controller may change route mid-session).
             rxThread = Thread({
-                val buf = ByteArray(4096)
+                // The kernel accessory driver moves data in 16 KB bulk requests;
+                // a smaller read buffer can lose the tail of a large transfer.
+                val buf = ByteArray(16384)
+                val parser = DumlStreamParser()
                 while (running.get()) {
                     try {
                         val n = inputStream.read(buf)
                         if (n < 0) {
-                            running.set(false)
+                            linkLost()
                             break
                         }
+                        if (n == 0) continue
+                        // Route tracking as in v2.2: take the route from a read
+                        // that starts with an RCLink envelope.
                         if (n >= 4 && buf[0] == 0x55.toByte() && buf[1] == 0xCC.toByte()) {
                             lastRoute = byteArrayOf(buf[2], buf[3])
                         }
-                        // Scan for aircraft serial in telemetry stream
-                        if (detectedSerial.isEmpty() && n > 0) {
-                            rxBuffer.append(String(buf, 0, n, Charsets.ISO_8859_1))
-                            if (rxBuffer.length > 32768) rxBuffer.delete(0, rxBuffer.length - 16384)
-                            val fullMatch = serialPattern.find(rxBuffer)
-                            if (fullMatch != null) {
-                                detectedSerial = fullMatch.value
-                            } else {
-                                val modelMatch = modelPattern.find(rxBuffer)
-                                if (modelMatch != null) detectedSerial = modelMatch.value
-                            }
-                        }
-                        // Log received DUML frames for diagnostics
-                        if (n >= 13) {
-                            val rxLog = rxListener
-                            if (rxLog != null) {
-                                val frame = buf.copyOfRange(0, n)
-                                rxLog(frame)
-                            }
-                        }
+                        for (packet in parser.feed(buf, 0, n)) rxListener?.invoke(packet)
                     } catch (_: IOException) {
-                        running.set(false)
+                        linkLost()
                         break
                     }
                 }
             }, "AOA-RX").apply { isDaemon = true; start() }
 
-            // Start TX thread
+            // TX thread — one writer, so frames never interleave on the wire.
             txThread = Thread({
                 while (running.get()) {
                     try {
@@ -165,7 +166,7 @@ class AccessoryTransport private constructor(
                             outputStream.write(frame, 0, frame.size)
                             outputStream.flush()
                         } catch (_: IOException) {
-                            running.set(false)
+                            linkLost()
                             break
                         }
                         try { Thread.sleep(3) } catch (_: InterruptedException) { break }
@@ -175,7 +176,7 @@ class AccessoryTransport private constructor(
                 }
             }, "AOA-TX").apply { isDaemon = true; start() }
 
-            // Start RCLink keepalive thread — uses the global sequence counter
+            // RCLink keepalive thread — uses the global sequence counter
             // so keepalive, bootstrap, and FCC frames never collide on seq numbers
             keepaliveThread = Thread({
                 val builder = DumplBuilder()
@@ -196,8 +197,18 @@ class AccessoryTransport private constructor(
         return true
     }
 
+    /** Marks the link dead and tells the owner, once, unless we closed it ourselves. */
+    private fun linkLost() {
+        running.set(false)
+        if (!closedByUs.get() && closeNotified.compareAndSet(false, true)) {
+            onClosed?.invoke()
+        }
+    }
+
     /** Returns the last route bytes seen from the controller. */
     fun currentRoute(): ByteArray = lastRoute.copyOf()
+
+    override fun send(dumlFrame: ByteArray): Boolean = write(wrapRclink(dumlFrame, lastRoute))
 
     /**
      * Enqueues a frame for writing. The frame should already be wrapped
@@ -213,17 +224,8 @@ class AccessoryTransport private constructor(
         }
     }
 
-    override fun read(buffer: ByteArray, length: Int, timeoutMs: Int): Int {
-        return try {
-            val avail = inputStream.available()
-            if (avail <= 0) return 0
-            inputStream.read(buffer, 0, minOf(length, avail))
-        } catch (_: IOException) {
-            -1
-        }
-    }
-
     override fun close() {
+        closedByUs.set(true)
         running.set(false)
         try { rxThread?.interrupt() } catch (_: Exception) {}
         try { txThread?.interrupt() } catch (_: Exception) {}
@@ -236,6 +238,7 @@ class AccessoryTransport private constructor(
     companion object {
 
         private const val ACTION_USB_PERMISSION = "com.freefcc.n1.USB_PERMISSION"
+        private val DEFAULT_ROUTE = byteArrayOf(0x49, 0x57)
 
         /**
          * @param requestPermission ask the user for USB permission if we do not
@@ -274,8 +277,16 @@ class AccessoryTransport private constructor(
                 inputStream,
                 outputStream,
                 pfd,
-                "USB Accessory: ${accessory.manufacturer}/${accessory.model}"
+                "USB Accessory: ${accessory.manufacturer}/${accessory.model}",
+                describe(accessory)
             )
+        }
+
+        fun describe(accessory: UsbAccessory): String = buildString {
+            append("AOA manufacturer=").append(accessory.manufacturer)
+            append(" model=").append(accessory.model)
+            append(" version=").append(accessory.version)
+            accessory.description?.takeIf { it.isNotBlank() }?.let { append(" description=").append(it) }
         }
     }
 }
@@ -297,6 +308,9 @@ class VcomTransport private constructor(
     private val epOut: UsbEndpoint,
     private val epIn: UsbEndpoint,
     override val name: String,
+    override val details: String,
+    /** UsbDevice.deviceName, used to tell our device's detach from any other. */
+    val deviceName: String,
     /** False when the device was matched by endpoint shape, not by DJI's vendor ID. */
     val isRecognizedDji: Boolean
 ) : DumplTransport {
@@ -304,32 +318,46 @@ class VcomTransport private constructor(
     private val running = AtomicBoolean(false)
     private var rxThread: Thread? = null
 
-    /** Optional listener for received DUML frames — used for diagnostics. */
-    var rxListener: ((ByteArray) -> Unit)? = null
+    @Volatile
+    override var rxListener: ((DumlPacket) -> Unit)? = null
+
+    /**
+     * Bulk reads cannot tell "no data" from "unplugged", so VCOM relies on the
+     * USB_DEVICE_DETACHED broadcast in the activity instead of this callback.
+     */
+    @Volatile
+    override var onClosed: (() -> Unit)? = null
+
+    override val isOpen: Boolean get() = running.get()
 
     override fun open(): Boolean {
         if (running.compareAndSet(false, true)) {
             rxThread = Thread({
-                val buf = ByteArray(512)
+                val buf = ByteArray(16384)
+                val parser = DumlStreamParser()
                 while (running.get()) {
                     val n = connection.bulkTransfer(epIn, buf, buf.size, 1000)
-                    if (n < 0 && !running.get()) break
-                    if (n >= 13) rxListener?.invoke(buf.copyOfRange(0, n))
+                    if (n < 0) {
+                        // Either a timeout or a vanished device; don't spin on the latter.
+                        try { Thread.sleep(20) } catch (_: InterruptedException) { break }
+                        continue
+                    }
+                    if (n == 0) continue
+                    for (packet in parser.feed(buf, 0, n)) rxListener?.invoke(packet)
                 }
             }, "VCOM-RX").apply { isDaemon = true; start() }
         }
         return true
     }
 
+    @Synchronized
     override fun write(frame: ByteArray): Boolean {
         if (!running.get()) return false
         val n = connection.bulkTransfer(epOut, frame, frame.size, 1000)
         return n == frame.size
     }
 
-    override fun read(buffer: ByteArray, length: Int, timeoutMs: Int): Int {
-        return connection.bulkTransfer(epIn, buffer, length, timeoutMs)
-    }
+    override fun send(dumlFrame: ByteArray): Boolean = write(dumlFrame)
 
     override fun close() {
         running.set(false)
@@ -385,9 +413,19 @@ class VcomTransport private constructor(
 
             return VcomTransport(
                 conn, endpoints.iface, endpoints.epOut, endpoints.epIn,
-                "USB VCOM: ${device.vendorId}/${device.productId}",
+                "USB VCOM: %04X/%04X".format(device.vendorId, device.productId),
+                describe(device),
+                device.deviceName,
                 isDjiVendor(device)
             )
+        }
+
+        private fun describe(device: UsbDevice): String = buildString {
+            append("VCOM vid=%04X pid=%04X".format(device.vendorId, device.productId))
+            device.manufacturerName?.let { append(" manufacturer=").append(it) }
+            device.productName?.let { append(" product=").append(it) }
+            append(" version=").append(device.version)
+            append(" interfaces=").append(device.interfaceCount)
         }
 
         /**

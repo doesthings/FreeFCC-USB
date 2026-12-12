@@ -1,0 +1,78 @@
+name: It works on my setup!
+description: Tell us which hardware and firmware FCC worked on.
+title: "[Works] <drone> + <controller>"
+labels: ["works-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Success reports help others know what to expect. Please include firmware versions.
+  - type: input
+    id: app_version
+    attributes:
+      label: App version
+      placeholder: "2.3"
+    validations:
+      required: true
+  - type: input
+    id: drone
+    attributes:
+      label: Drone model
+    validations:
+      required: true
+  - type: input
+    id: aircraft_fw
+    attributes:
+      label: Aircraft firmware
+    validations:
+      required: true
+  - type: dropdown
+    id: controller
+    attributes:
+      label: Controller
+      options:
+        - RC-N1
+        - RC-N2
+        - RC-N3
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: controller_fw
+    attributes:
+      label: Controller firmware
+    validations:
+      required: true
+  - type: input
+    id: fly_version
+    attributes:
+      label: DJI Fly version
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone model, Android version and ROM
+      placeholder: "Pixel 7, Android 15"
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection method
+      options:
+        - RC top port (AOA accessory)
+        - Direct to drone over USB
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: How did you confirm FCC (Signal graph, range)? Anything that needed a retry?
+  - type: textarea
+    id: diagnostic_report
+    attributes:
+      label: Diagnostic report (optional)
+      description: Log tab > **Copy report**, pasted as text.
+      render: text
