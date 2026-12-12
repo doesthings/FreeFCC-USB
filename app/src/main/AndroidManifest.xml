@@ -3,9 +3,8 @@
 
     <uses-feature android:name="android.hardware.usb.accessory" android:required="false" />
 
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
+    <!-- No INTERNET permission: the app is fully offline. The package list
+         below is only used for the "Open DJI Fly" shortcut. -->
     <queries>
         <package android:name="dji.go.v5" />
         <package android:name="dji.go.v4" />
@@ -18,7 +17,7 @@
     </queries>
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"

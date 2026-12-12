@@ -13,11 +13,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
-import java.util.Collections
+import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** How confident we are that the last apply actually landed. */
+enum class Verdict { NONE, OK, WARN, ERROR }
 
 data class AppState(
     val status: String = "idle",
@@ -27,47 +29,64 @@ data class AppState(
     val isFccEnabled: Boolean = false,
     val isBusy: Boolean = false,
     val busyProgress: Float = 0f,
-    val controllerModel: String = "",
     val transportKind: String = "",
     val autoFcc: Boolean = false,
+    val verdict: Verdict = Verdict.NONE,
+    val verdictText: String = "",
     val logMessages: List<String> = emptyList()
 )
 
 /**
  * Manages all app state and business logic.
  *
- * Matches the DJI controller's connection flow 1:1:
- * 1. Open AOA accessory on the TOP USB port
- * 2. Start dedicated TX thread with 3ms inter-frame delay
- * 3. Send bootstrap handshake (CONN_BOOTSTRAP_3100 + CONN_BOOTSTRAP_0000)
- * 4. Start RCLink keepalive thread (every 2.5s)
- * 5. Send FCC DUMPL frames wrapped in RCLink envelope
+ * Connection flow on the RC's TOP port:
+ * 1. Open the AOA accessory
+ * 2. Start the TX / RX / keepalive threads (see [AccessoryTransport])
+ * 3. Send the bootstrap handshake
+ * 4. Send the FCC profile wrapped in RCLink envelopes, and count the replies
  */
 class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     private val _state = MutableStateFlow(AppState())
     val state: StateFlow<AppState> = _state.asStateFlow()
 
+    @Volatile
     private var transport: DumplTransport? = null
     private val prefs = app.getSharedPreferences("freefcc_n1", Context.MODE_PRIVATE)
 
     /**
-     * Command IDs we are currently expecting responses for, and how many came
-     * back. Armed before each pass and read after it, so the log can say which
-     * command path the controller actually answered on this hardware.
+     * Held for the whole of every burst (apply, repeat cycle, CE restore).
+     * Each burst has to land inside the service-mode window on its own; two
+     * of them interleaving on the wire would break both.
      */
-    private val ackKeys = Collections.newSetFromMap(ConcurrentHashMap<Int, Boolean>())
-    private val ackHits = AtomicInteger(0)
+    private val sendLock = Any()
+
+    private val connecting = AtomicBoolean(false)
+    private val busy = AtomicBoolean(false)
+    private val autoPending = AtomicBoolean(false)
+    private var initialized = false
+
+    /** Set once the ViewModel is gone; late connects must not grab the port. */
+    @Volatile
+    private var cleared = false
+
+    /** Matches replies to the frames we just sent. */
+    private val replyWatch = ReplyWatch()
+
+    /** Every reply line, kept for the diagnostic report but not the on-screen log. */
+    private val replyLog = ArrayDeque<String>()
 
     /** The pass that got answered last time, re-used by the repeat service. */
     @Volatile
     private var preferredSender: Int = SENDER_CAPTURE
 
+    @Volatile
+    private var fccRepeatThread: Thread? = null
+
     companion object {
         /**
          * Sender byte from the captured sequence — device 2, index 4. The
-         * broadest set of field reports (Mini 3 Pro / 4 Pro / 5 Pro, Lito 1,
-         * Neo 2, Mavic Mini, on RC-N1/N2/N3) come from builds using this.
+         * broadest set of field reports come from builds using this.
          */
         const val SENDER_CAPTURE = 0x82
 
@@ -82,20 +101,37 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
         /** How long Connect keeps looking for a free USB port. */
         const val CONNECT_TIMEOUT_MS = 15_000L
+
+        const val MAX_LOG_LINES = 500
+        const val MAX_REPLY_LINES = 400
     }
 
     /** One self-contained attempt at switching the radio. */
     private data class Pass(val label: String, val sender: Int)
 
+    // ── Lifecycle ────────────────────────────────────────────────────────
+
+    /** Safe to call from every Activity.onCreate — only the first call does anything. */
     fun init() {
-        val model = try { Build.DEVICE } catch (_: Exception) { "unknown" }
+        if (initialized) return
+        initialized = true
         val autoEnabled = prefs.getBoolean("auto_fcc", false)
-        update { copy(controllerModel = model, status = "disconnected", autoFcc = autoEnabled) }
+        update { copy(status = "disconnected", autoFcc = autoEnabled) }
+        log("FreeFCC USB ${BuildConfig.VERSION_NAME} on ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}")
 
         if (autoEnabled) {
             log("Auto-FCC enabled — connecting and applying...")
             autoConnectAndApply()
         }
+    }
+
+    override fun onCleared() {
+        cleared = true
+        stopFccRepeat()
+        val t = transport
+        transport = null
+        try { t?.close() } catch (_: Exception) {}
+        super.onCleared()
     }
 
     fun toggleAutoFcc() {
@@ -105,32 +141,81 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         log(if (newValue) "Auto-FCC enabled" else "Auto-FCC disabled")
     }
 
+    /** The controller was plugged in while the app was already open. */
+    fun onAccessoryAttached() {
+        if (transport != null || connecting.get() || autoPending.get()) return
+        if (_state.value.autoFcc) {
+            log("Controller plugged in — Auto-FCC applying")
+            autoConnectAndApply()
+        } else {
+            log("Controller plugged in — tap Connect")
+        }
+    }
+
+    /**
+     * Android reported a USB accessory or device going away. Only acts if it
+     * is the one we are using — a hub or another device detaching must not
+     * drop the link.
+     */
+    fun onUsbDetached(isAccessory: Boolean, deviceName: String?) {
+        val t = transport ?: return
+        val ours = when (t) {
+            is AccessoryTransport -> isAccessory
+            is VcomTransport -> !isAccessory && (deviceName == null || deviceName == t.deviceName)
+            else -> false
+        }
+        if (ours) handleLinkLost(t, "USB disconnected")
+    }
+
+    /** Tears down [t] if it is still the current link; a stale notification is ignored. */
+    private fun handleLinkLost(t: DumplTransport, reason: String) {
+        if (transport !== t) return
+        stopFccRepeat()
+        transport = null
+        try { t.close() } catch (_: Exception) {}
+        update {
+            copy(
+                status = "disconnected",
+                isConnected = false,
+                isBusy = false,
+                transportKind = "",
+                transportName = "",
+                message = "$reason. Plug the phone back in and tap Connect."
+            )
+        }
+        log("$reason — link closed")
+    }
+
+    // ── Connect ──────────────────────────────────────────────────────────
+
     private fun autoConnectAndApply() {
+        if (!autoPending.compareAndSet(false, true)) return
         runOnIO {
+            try { autoConnectAndApplyInner() } finally { autoPending.set(false) }
+        }
+    }
+
+    private suspend fun autoConnectAndApplyInner() {
+        run {
             delay(1000)
             update { copy(status = "connecting", message = "Auto-connecting...") }
             if (!connectInternal()) {
-                log("Auto-FCC: controller not found")
-                update { copy(status = "disconnected", message = "Controller not found. Make sure DJI Fly is closed and the phone is connected to the TOP USB port.") }
-                return@runOnIO
+                if (transport == null) {
+                    log("Auto-FCC: controller not found")
+                    update { copy(status = "disconnected", message = "Controller not found. Make sure DJI Fly is closed and the phone is connected to the TOP USB port.") }
+                }
+                return
             }
             log("Auto-FCC: connected")
             update { copy(status = "connected", isConnected = true, message = "Connected. Auto-applying FCC...") }
             delay(500)
-            update { copy(status = "applying", isBusy = true, busyProgress = 0f, message = "Auto-enabling FCC...") }
-            val success = applyFccInternal()
-            if (success) {
-                update { copy(status = "fcc_enabled", message = "FCC mode enabled (auto)", isFccEnabled = true, isBusy = false, busyProgress = 1f, isConnected = true) }
-                log("Auto-FCC: FCC mode enabled")
-                startFccRepeat()
-            } else {
-                update { copy(status = "connected", message = "Auto-FCC failed — try manually", isBusy = false, busyProgress = 0f) }
-                log("Auto-FCC: apply failed")
-            }
+            if (!busy.compareAndSet(false, true)) return
+            try { runApply(auto = true) } finally { busy.set(false) }
         }
     }
 
     fun connect() {
+        if (connecting.get()) return
         update { copy(status = "connecting", message = "Connecting to controller...") }
         log("Connecting to controller...")
         log("Make sure DJI Fly is closed and the phone is plugged into the TOP USB port.")
@@ -144,67 +229,90 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     log("Resuming FCC repeat")
                     startFccRepeat()
                 }
-            } else {
+            } else if (transport == null) {
                 update { copy(status = "disconnected", message = "Controller not found. Close DJI Fly, plug into the TOP USB port, then tap Connect.", isConnected = false) }
-                log("Connection failed — no DJI USB accessory detected")
+                log("Connection failed — no DJI USB accessory or device detected")
             }
         }
     }
 
     /**
-     * Opens the AOA accessory on the TOP port, starts the TX thread,
-     * and sends the bootstrap handshake — matching the DJI controller exactly.
+     * Opens the AOA accessory on the TOP port (or a VCOM device), starts the
+     * transport threads and sends the bootstrap handshake.
      */
     private fun connectInternal(): Boolean {
-        // The accessory is exclusive, so while DJI Fly holds it this returns
-        // nothing. Rather than failing immediately, keep looking for a few
-        // seconds — that way the user can background or close DJI Fly after
-        // tapping Connect and the app picks the port up the moment it frees.
-        val deadline = System.currentTimeMillis() + CONNECT_TIMEOUT_MS
-        var announced = false
-        var firstAttempt = true
-        while (true) {
-            // Only the first attempt may raise the USB permission dialog, or the
-            // retry loop would put one on screen every 500ms.
-            val askPermission = firstAttempt
-            firstAttempt = false
+        if (transport?.isOpen == true) return true
+        if (!connecting.compareAndSet(false, true)) return false
+        try {
+            // A stale, dead transport from before must not linger.
+            transport?.let { try { it.close() } catch (_: Exception) {} }
+            transport = null
 
-            // Try AOA first (phone plugged into RC's USB port)
-            val accessory = AccessoryTransport.open(app, askPermission)
-            if (accessory != null) {
-                accessory.rxListener = { frame -> logRxFrame(frame) }
-                accessory.open()
-                transport = accessory
-                update { copy(transportName = accessory.name, transportKind = "USB-AOA") }
-                sendBootstrap()
-                log("Connected via AOA (RC USB port)")
-                log("Bootstrap handshake sent")
-                return true
-            }
+            // The accessory is exclusive, so while DJI Fly holds it this returns
+            // nothing. Rather than failing immediately, keep looking for a few
+            // seconds — that way the user can background or close DJI Fly after
+            // tapping Connect and the app picks the port up the moment it frees.
+            val deadline = System.currentTimeMillis() + CONNECT_TIMEOUT_MS
+            var announced = false
+            var firstAttempt = true
+            while (true) {
+                // Only the first attempt may raise the USB permission dialog, or the
+                // retry loop would put one on screen every 500ms.
+                val askPermission = firstAttempt
+                firstAttempt = false
 
-            // Try VCOM (phone plugged directly into drone's USB-C port)
-            val vcom = VcomTransport.open(app, askPermission)
-            if (vcom != null) {
-                vcom.rxListener = { frame -> logRxFrame(frame) }
-                vcom.open()
-                transport = vcom
-                update { copy(transportName = vcom.name, transportKind = "USB-VCOM") }
-                log("Connected via VCOM (drone USB port)")
-                if (!vcom.isRecognizedDji) {
-                    log("Warning: device did not match DJI's vendor ID — this may not be the drone")
+                // Try AOA first (phone plugged into RC's USB port)
+                val accessory = AccessoryTransport.open(app, askPermission)
+                if (accessory != null) {
+                    attach(accessory, "USB-AOA")
+                    if (transport !== accessory) return false
+                    sendBootstrap()
+                    log("Connected via AOA (RC USB port)")
+                    log(accessory.details)
+                    log("Bootstrap handshake sent")
+                    return true
                 }
-                log("Direct-to-drone mode — FCC will persist while DJI Fly stays connected via RC")
-                return true
-            }
 
-            if (System.currentTimeMillis() >= deadline) return false
-            if (!announced) {
-                announced = true
-                log("Port busy or not ready — retrying for ${CONNECT_TIMEOUT_MS / 1000}s")
-                log("If DJI Fly is holding the port, close it now")
+                // Try VCOM (phone plugged directly into drone's USB-C port)
+                val vcom = VcomTransport.open(app, askPermission)
+                if (vcom != null) {
+                    attach(vcom, "USB-VCOM")
+                    if (transport !== vcom) return false
+                    log("Connected via VCOM (drone USB port)")
+                    log(vcom.details)
+                    if (!vcom.isRecognizedDji) {
+                        log("Warning: device did not match DJI's vendor ID — this may not be the drone")
+                    }
+                    log("Direct-to-drone mode — FCC will persist while DJI Fly stays connected via RC")
+                    return true
+                }
+
+                if (cleared || System.currentTimeMillis() >= deadline) return false
+                if (!announced) {
+                    announced = true
+                    log("Port busy or not ready — retrying for ${CONNECT_TIMEOUT_MS / 1000}s")
+                    log("If DJI Fly is holding the port, close it now")
+                }
+                sleepQuietly(500)
             }
-            sleepQuietly(500)
+        } finally {
+            connecting.set(false)
         }
+    }
+
+    private fun attach(t: DumplTransport, kind: String) {
+        t.rxListener = { packet -> onPacket(packet) }
+        t.onClosed = { handleLinkLost(t, "USB link lost") }
+        // Publish before starting the threads, so a link that dies at once is
+        // still torn down by onClosed instead of being reported as connected.
+        transport = t
+        t.open()
+        if (cleared) {
+            transport = null
+            try { t.close() } catch (_: Exception) {}
+            return
+        }
+        update { copy(transportName = t.name, transportKind = kind) }
     }
 
     /**
@@ -229,23 +337,72 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         t.write(wrapRclink(frame2))
     }
 
-    private var fccRepeatThread: Thread? = null
+    // ── Apply ────────────────────────────────────────────────────────────
 
     fun enableFcc() {
         if (!isControllerReachable()) return
-        update { copy(status = "applying", isBusy = true, busyProgress = 0f, message = "Enabling FCC mode...") }
-        log("Enabling FCC mode...")
+        if (!busy.compareAndSet(false, true)) return
+        // The repeat thread must not fire mid-apply. A repeat pass already in
+        // flight finishes first — runApply waits for sendLock.
+        stopFccRepeat()
         runOnIO {
-            val success = applyFccInternal()
-            if (success) {
-                update { copy(status = "fcc_enabled", message = "FCC mode enabled — switch to DJI Fly now", isFccEnabled = true, isBusy = false, busyProgress = 1f, isConnected = true) }
-                log("FCC mode enabled — starting repeat service to maintain FCC")
-                startFccRepeat()
-            } else {
-                update { copy(status = "connected", message = "FCC apply failed — is the drone on and linked?", isBusy = false, busyProgress = 0f) }
-                log("FCC apply failed — writes failed")
-            }
+            try { runApply(auto = false) } finally { busy.set(false) }
         }
+    }
+
+    private fun runApply(auto: Boolean) {
+        update {
+            copy(
+                status = "applying", isBusy = true, busyProgress = 0f,
+                message = if (auto) "Auto-enabling FCC..." else "Enabling FCC mode...",
+                verdict = Verdict.NONE, verdictText = ""
+            )
+        }
+        log(if (auto) "Auto-FCC: applying" else "Enabling FCC mode...")
+        val t = transport
+        val result = applyFccInternal()
+        if (t == null || transport !== t) {
+            // Released or unplugged mid-apply: that path already set the state.
+            log("Apply interrupted — the USB link went away")
+            return
+        }
+        if (result == null) {
+            update { copy(status = "connected", message = "FCC apply failed — the USB writes did not go through. Reconnect and try again.", isBusy = false, busyProgress = 0f) }
+            log("FCC apply failed — writes failed")
+            return
+        }
+        val (verdict, text) = judge(result)
+        update {
+            copy(
+                status = "fcc_enabled",
+                message = text,
+                isFccEnabled = true,
+                isBusy = false,
+                busyProgress = 1f,
+                isConnected = true,
+                verdict = verdict,
+                verdictText = text
+            )
+        }
+        log("FCC commands sent — $text")
+        log("Repeating every few seconds while connected")
+        startFccRepeat()
+    }
+
+    /** What one apply heard back, summed over every pass. */
+    private data class ApplyResult(val replies: Int, val ok: Int, val rejected: Int, val looseOnly: Int)
+
+    private fun judge(r: ApplyResult): Pair<Verdict, String> = when {
+        r.replies == 0 && r.looseOnly == 0 ->
+            Verdict.ERROR to "No replies from the aircraft. Check the drone is on and linked to the controller, then re-apply."
+        r.replies == 0 ->
+            Verdict.WARN to "Replies came back but could not be matched to the frames sent. Check DJI Fly → Transmission."
+        r.rejected > 0 && r.ok == 0 ->
+            Verdict.ERROR to "The aircraft rejected every command (${r.rejected} rejections). This firmware may block the change."
+        r.rejected > 0 ->
+            Verdict.WARN to "${r.ok} accepted, ${r.rejected} rejected. Release the USB, open DJI Fly and check Transmission."
+        else ->
+            Verdict.OK to "${r.ok} commands accepted. Release the USB, open DJI Fly and check Transmission."
     }
 
     /**
@@ -253,12 +410,12 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * sending it before every FLYCONTROLLER frame, each with its own settle
      * delay, stretched the burst far past the service-mode window.
      */
-    private fun sendAssistantUnlock(t: DumplTransport, route: ByteArray, sender: Int) {
+    private fun sendAssistantUnlock(t: DumplTransport, sender: Int) {
         val unlock = DumplBuilder().buildFrame(
             DumplFrame(sender, 0x40, 0x03, 0xDF, 0x03, byteArrayOf(0x01, 0x00, 0x00, 0x00))
         )
-        t.write(if (t is VcomTransport) unlock else wrapRclink(unlock, route))
-        sleepQuietly(60)
+        t.send(unlock)
+        sleepFully(60)
     }
 
     /**
@@ -266,26 +423,28 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * service mode, frame 21 closes it, and everything in between has to land
      * inside that window. At 30ms per frame a pass takes about 0.65s.
      *
+     * A pass is never cut short: stopping between frames 1 and 21 would leave
+     * the aircraft in service mode. An interrupt is remembered and re-raised
+     * once the pass is done, and the spacing is kept the whole way through.
+     *
      * Returns true if any frame reached the transport.
      */
     private fun sendPass(
         t: DumplTransport,
-        route: ByteArray,
         profile: ProfileLoader.Profile,
         sender: Int,
-        onFrameSent: (() -> Unit)? = null
+        onFrameSent: ((ByteArray) -> Unit)? = null
     ): Boolean {
-        val isVcom = t is VcomTransport
         var anyWrite = false
-        sendAssistantUnlock(t, route, sender)
+        sendAssistantUnlock(t, sender)
         for (round in 0 until profile.rounds) {
             for (def in profile.frameDefs) {
                 val frame = ProfileLoader.buildFrame(def, sender, profile.cmdType)
-                if (t.write(if (isVcom) frame else wrapRclink(frame, route))) anyWrite = true
-                onFrameSent?.invoke()
-                sleepQuietly(profile.interFrameDelay)
+                onFrameSent?.invoke(frame)
+                if (t.send(frame)) anyWrite = true
+                sleepFully(profile.interFrameDelay)
             }
-            sleepQuietly(profile.interRoundDelay)
+            sleepFully(profile.interRoundDelay)
         }
         return anyWrite
     }
@@ -294,28 +453,29 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * Applies FCC by sweeping every command path that has been confirmed
      * working in the field, because none of them works everywhere:
      *
-     * - profile @ 0x82 — the sender byte from the capture. Reported working on
-     *   Mini 3 Pro / 4 Pro / 5 Pro, Lito 1, Neo 2 and Mavic Mini across
-     *   RC-N1/N2/N3, once the burst is tight enough.
+     * - profile @ 0x82 — the sender byte from the capture.
      * - profile @ 0x02 — network 0, the sender bootstrap and keepalive use.
      *   Reported working on Lito X1 + RC-N3.
      * - WLM 0x51/0x04 — the single-command radio switch.
      *
      * Each pass is independent, so a pass that the hardware ignores costs
-     * nothing but its own runtime. Responses are counted per pass and logged,
-     * which is what tells us (and anyone filing a report) which path this
-     * particular drone / RC / phone / DJI Fly combination actually answers on.
+     * nothing but its own runtime. Replies are matched to the exact frames
+     * sent (by sequence number) and logged per pass, which is what tells us
+     * — and anyone filing a report — which path this particular drone / RC /
+     * phone / DJI Fly combination actually answers on, and whether it said yes.
+     *
+     * Returns null if nothing could be written at all.
      */
-    private fun applyFccInternal(): Boolean {
-        val t = transport ?: return false
-        val isVcom = t is VcomTransport
-        val route = if (t is AccessoryTransport) t.currentRoute() else byteArrayOf(0x49, 0x57)
+    private fun applyFccInternal(): ApplyResult? = synchronized(sendLock) { applyLocked() }
+
+    private fun applyLocked(): ApplyResult? {
+        val t = transport ?: return null
 
         val profile = try {
             ProfileLoader.load(app, "fcc.json")
         } catch (e: Exception) {
             log("Failed to load FCC profile: ${e.message}")
-            return false
+            return null
         }
 
         val passes = listOf(
@@ -327,59 +487,67 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         var sent = 0
         var anyWrite = false
         var bestSender = SENDER_CAPTURE
-        var bestAcks = 0
+        var bestOk = -1
+        var replies = 0
+        var ok = 0
+        var rejected = 0
+        var looseOnly = 0
 
         log("Sweeping ${passes.size} paths x ${profile.rounds} rounds @ ${profile.interFrameDelay}ms/frame")
 
         for (pass in passes) {
-            armAckWatch(profile.frameDefs.map { (it.cmdSet shl 8) or it.cmdId })
-            val wrote = sendPass(t, route, profile, pass.sender) {
+            replyWatch.arm()
+            val wrote = sendPass(t, profile, pass.sender) { frame ->
+                replyWatch.expect(frame)
                 sent++
                 _state.update { it.copy(busyProgress = sent.toFloat() / totalSends) }
             }
             if (wrote) anyWrite = true
-            val acks = readAckWatch(profile.readWindowMs)
-            log("${pass.label}: $acks response${if (acks == 1) "" else "s"}")
-            if (acks > bestAcks) {
-                bestAcks = acks
+            val s = replyWatch.collect(profile.readWindowMs)
+            log("${pass.label}: ${s.describe()}")
+            replies += s.exact; ok += s.ok; rejected += s.rejected; looseOnly += s.looseOnly
+            // Prefer the path the aircraft said yes to; fall back to any reply.
+            val score = if (s.exact > 0) s.ok * 1000 + s.exact else s.looseOnly
+            if (score > bestOk) {
+                bestOk = score
                 bestSender = pass.sender
             }
         }
 
         // WLM radio switch last, so it can never delay service-mode entry for
         // the profile passes the way it did when it ran first with a 1.3s wait.
-        armAckWatch(listOf((0x51 shl 8) or 0x04))
-        val wlm = DumplBuilder().buildFrame(
-            DumplFrame(SENDER_WLM, 0x40, 0x51, 0x04, 0xEE, ByteArray(0))
-        )
-        if (t.write(if (isVcom) wlm else wrapRclink(wlm, route))) anyWrite = true
+        replyWatch.arm()
+        val wlm = DumplBuilder().buildFrame(DumplFrame(SENDER_WLM, 0x40, 0x51, 0x04, 0xEE, ByteArray(0)))
+        replyWatch.expect(wlm)
+        if (t.send(wlm)) anyWrite = true
         sent++
         _state.update { it.copy(busyProgress = sent.toFloat() / totalSends) }
-        val wlmAcks = readAckWatch(profile.readWindowMs)
-        log("WLM 0x51/04: $wlmAcks response${if (wlmAcks == 1) "" else "s"}")
+        val w = replyWatch.collect(profile.readWindowMs)
+        log("WLM 0x51/04: ${w.describe()}")
+        replies += w.exact; ok += w.ok; rejected += w.rejected; looseOnly += w.looseOnly
 
         preferredSender = bestSender
-        if (bestAcks > 0) {
-            log("Controller answered on %02X — repeat will use that path".format(bestSender))
-        } else if (wlmAcks == 0) {
-            log("No responses on any path — the RC may not be relaying to the drone")
+        if (bestOk > 0) {
+            log("Best path: sender %02X — repeat will use it".format(bestSender))
         }
-        return anyWrite
+        if (!anyWrite) return null
+        return ApplyResult(replies, ok, rejected, looseOnly)
     }
 
-    /** Arms the response counter for the given cmdSet/cmdId keys. */
-    private fun armAckWatch(keys: List<Int>) {
-        ackKeys.clear()
-        ackKeys.addAll(keys)
-        ackHits.set(0)
-    }
-
-    /** Waits out the read window and returns how many responses came back. */
-    private fun readAckWatch(windowMs: Int): Int {
-        sleepQuietly(windowMs.toLong().coerceAtLeast(50L))
-        val hits = ackHits.get()
-        ackKeys.clear()
-        return hits
+    /**
+     * Sleeps the full [ms] even if interrupted, then restores the interrupt
+     * flag. Used inside a burst, where the spacing is load-bearing.
+     */
+    private fun sleepFully(ms: Long) {
+        if (ms <= 0) return
+        val end = System.nanoTime() + ms * 1_000_000
+        var interrupted = false
+        while (true) {
+            val left = (end - System.nanoTime()) / 1_000_000
+            if (left <= 0) break
+            try { Thread.sleep(left) } catch (_: InterruptedException) { interrupted = true }
+        }
+        if (interrupted) Thread.currentThread().interrupt()
     }
 
     private fun sleepQuietly(ms: Long) {
@@ -387,8 +555,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         try {
             Thread.sleep(ms)
         } catch (_: InterruptedException) {
-            // Keep the flag set so a cancelled repeat pass unwinds promptly
-            // instead of running to the end of the sequence.
+            // Keep the flag set so a cancelled repeat pass unwinds promptly.
             Thread.currentThread().interrupt()
         }
     }
@@ -402,42 +569,52 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      */
     private fun startFccRepeat() {
         stopFccRepeat()
+        val t = transport ?: return
         fccRepeatThread = Thread({
-            val t = transport ?: return@Thread
             val profile = try {
                 ProfileLoader.load(app, "fcc.json")
             } catch (_: Exception) { return@Thread }
 
-            while (_state.value.isFccEnabled && transport != null) {
+            while (_state.value.isFccEnabled && transport === t && t.isOpen) {
                 try { Thread.sleep(profile.repeatIntervalMs) } catch (_: InterruptedException) { break }
-                if (!_state.value.isFccEnabled || transport == null) break
+                if (!_state.value.isFccEnabled || transport !== t || Thread.currentThread().isInterrupted) break
 
-                val route = if (t is AccessoryTransport) t.currentRoute() else byteArrayOf(0x49, 0x57)
-                sendPass(t, route, profile, preferredSender)
-
-                // Same shape as apply: WLM last, so whichever path this
-                // hardware responds to gets re-sent every cycle.
-                val wlm = DumplBuilder().buildFrame(
-                    DumplFrame(SENDER_WLM, 0x40, 0x51, 0x04, 0xEE, ByteArray(0))
-                )
-                t.write(if (t is VcomTransport) wlm else wrapRclink(wlm, route))
+                synchronized(sendLock) {
+                    if (Thread.currentThread().isInterrupted) return@synchronized
+                    sendPass(t, profile, preferredSender)
+                    if (Thread.currentThread().isInterrupted) return@synchronized
+                    // Same shape as apply: WLM last.
+                    val wlm = DumplBuilder().buildFrame(
+                        DumplFrame(SENDER_WLM, 0x40, 0x51, 0x04, 0xEE, ByteArray(0))
+                    )
+                    t.send(wlm)
+                }
             }
         }, "FCC-Repeat").apply { isDaemon = true; start() }
+    }
+
+    private fun stopFccRepeat() {
+        val th = fccRepeatThread
+        fccRepeatThread = null
+        th?.interrupt()
     }
 
     /**
      * Closes the USB transport without touching the FCC state.
      *
      * The AOA accessory is exclusive: while this app holds it, DJI Fly cannot
-     * connect to the controller. Testers have been unplugging the cable and
-     * force-closing the app to get around that. This does the same handoff
-     * without the unplug — the radio keeps whatever region was last applied.
+     * connect to the controller. This hands the port over without unplugging
+     * the cable — the radio keeps whatever region was last applied.
      */
     fun releaseUsb() {
         stopFccRepeat()
         val t = transport
         transport = null
-        try { t?.close() } catch (_: Exception) {}
+        update { copy(isConnected = false, isBusy = false) }
+        runOnIO {
+            // Let a burst already on the wire reach frame 21 before closing.
+            synchronized(sendLock) { try { t?.close() } catch (_: Exception) {} }
+        }
         update {
             copy(
                 status = "released",
@@ -452,32 +629,45 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         log("Repeat stopped. If the radio flips back to CE, reconnect and re-apply.")
     }
 
-    private fun stopFccRepeat() {
-        fccRepeatThread?.interrupt()
-        fccRepeatThread = null
-    }
-
     fun disableFcc() {
         if (!isControllerReachable()) return
+        if (!busy.compareAndSet(false, true)) return
         stopFccRepeat()
         update { copy(status = "restoring", isBusy = true, busyProgress = 0f, message = "Restoring CE mode...") }
         log("Restoring CE mode...")
+        val t0 = transport
         runOnIO {
-            val t = transport ?: return@runOnIO
-            val isVcom = t is VcomTransport
-            val profile = ProfileLoader.load(app, "ce_restore.json")
-            val route = if (t is AccessoryTransport) t.currentRoute() else byteArrayOf(0x49, 0x57)
-            var anySuccess = false
-            // Restore on both sender bytes for the same reason apply sweeps both.
-            for (sender in listOf(profile.sender, SENDER_NET0)) {
-                for (def in profile.frameDefs) {
-                    val frame = ProfileLoader.buildFrame(def, sender, profile.cmdType)
-                    if (t.write(if (isVcom) frame else wrapRclink(frame, route))) anySuccess = true
-                    sleepQuietly(profile.interFrameDelay)
+            try { restoreCe(t0) } finally { busy.set(false) }
+        }
+    }
+
+    private fun restoreCe(t0: DumplTransport?) {
+        run {
+            val ok = synchronized(sendLock) {
+                val t = transport ?: return@synchronized false
+                val profile = try {
+                    ProfileLoader.load(app, "ce_restore.json")
+                } catch (e: Exception) {
+                    log("Failed to load CE profile: ${e.message}")
+                    return@synchronized false
                 }
+                var anySuccess = false
+                // Restore on both sender bytes for the same reason apply sweeps both.
+                for (sender in listOf(profile.sender, SENDER_NET0)) {
+                    for (def in profile.frameDefs) {
+                        val frame = ProfileLoader.buildFrame(def, sender, profile.cmdType)
+                        if (t.send(frame)) anySuccess = true
+                        sleepFully(profile.interFrameDelay)
+                    }
+                }
+                anySuccess
             }
-            if (anySuccess) {
-                update { copy(status = "connected", message = "CE mode restored", isFccEnabled = false, isBusy = false) }
+            if (t0 == null || transport !== t0) {
+                log("CE restore interrupted — the USB link went away")
+                return
+            }
+            if (ok) {
+                update { copy(status = "connected", message = "CE mode restored", isFccEnabled = false, isBusy = false, verdict = Verdict.NONE, verdictText = "") }
                 log("CE mode restored")
             } else {
                 update { copy(status = "connected", message = "CE restore failed", isBusy = false) }
@@ -492,45 +682,57 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         return false
     }
 
-    private fun logRxFrame(raw: ByteArray) {
-        // Parse RCLink envelope or raw DUML frame
-        var offset = 0
-        if (raw.size >= 8 && raw[0] == 0x55.toByte() && raw[1] == 0xCC.toByte()) {
-            offset = 8 // skip RCLink header
+    // ── Replies ──────────────────────────────────────────────────────────
+
+    private fun onPacket(p: DumlPacket) {
+        // The controller streams telemetry continuously; only replies to
+        // frames we just sent are interesting.
+        if (!p.isResponse) return
+        val line = replyWatch.offer(p) ?: return
+        synchronized(replyLog) {
+            replyLog.addLast("${timestamp()} $line")
+            while (replyLog.size > MAX_REPLY_LINES) replyLog.removeFirst()
         }
-        if (offset + 13 > raw.size) return
-        val frame = raw.copyOfRange(offset, raw.size)
-        if (frame[0] != 0x55.toByte() || frame.size < 13) return
+    }
 
-        val sender = frame[4].toInt() and 0xFF
-        val dst = frame[5].toInt() and 0xFF
-        val seq = (frame[6].toInt() and 0xFF) or ((frame[7].toInt() and 0xFF) shl 8)
-        val cmdType = frame[8].toInt() and 0xFF
-        val cmdSet = frame[9].toInt() and 0xFF
-        val cmdId = frame[10].toInt() and 0xFF
-        val isResponse = (cmdType and 0x80) != 0
-        val payloadLen = frame.size - 13
-        val payloadHex = if (payloadLen > 0) {
-            frame.copyOfRange(11, 11 + minOf(payloadLen, 16)).joinToString(" ") { "%02X".format(it) }
-        } else ""
+    // ── Diagnostics ──────────────────────────────────────────────────────
 
-        // The controller streams telemetry continuously, so logging every frame
-        // buries the useful lines. Only responses to commands we just sent get
-        // counted and logged.
-        if (!isResponse) return
-        if (!ackKeys.contains((cmdSet shl 8) or cmdId)) return
-        ackHits.incrementAndGet()
-        log("RSP %02X→%02X seq=$seq set=%02X id=%02X${if (payloadLen > 0) " [$payloadHex]" else ""}".format(sender, dst, cmdSet, cmdId))
+    /** Plain-text report for bug reports: device info, the log, and every reply. */
+    fun buildReport(): String = buildString {
+        val s = _state.value
+        appendLine("FreeFCC USB diagnostic report")
+        appendLine("App: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        appendLine("Phone: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
+        appendLine("Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), build ${Build.DISPLAY}")
+        appendLine("Link: ${transport?.details ?: s.transportName.ifEmpty { "not connected" }}")
+        appendLine("State: ${s.status}, FCC applied=${s.isFccEnabled}, Auto-FCC=${s.autoFcc}")
+        if (s.verdictText.isNotEmpty()) appendLine("Verdict: ${s.verdict} — ${s.verdictText}")
+        appendLine()
+        appendLine("── Log (oldest first) ──")
+        s.logMessages.asReversed().forEach { appendLine(it) }
+        val replies = synchronized(replyLog) { replyLog.toList() }
+        if (replies.isNotEmpty()) {
+            appendLine()
+            appendLine("── Replies ──")
+            replies.forEach { appendLine(it) }
+        }
+    }
+
+    fun clearLog() {
+        synchronized(replyLog) { replyLog.clear() }
+        update { copy(logMessages = emptyList()) }
     }
 
     private fun update(block: AppState.() -> AppState) {
         _state.update { it.block() }
     }
 
+    private fun timestamp(): String = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+
     private fun log(message: String) {
         val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         val entry = "[$time] $message"
-        update { copy(logMessages = (listOf(entry) + logMessages).take(50)) }
+        update { copy(logMessages = (listOf(entry) + logMessages).take(MAX_LOG_LINES)) }
     }
 
     private fun runOnIO(block: suspend () -> Unit) {

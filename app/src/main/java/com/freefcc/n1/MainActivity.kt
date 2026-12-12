@@ -1,8 +1,15 @@
 package com.freefcc.n1
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
@@ -26,16 +33,16 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
-import kotlin.math.sin
-import kotlin.math.PI
 
 // ═══════════════════════════════════════════════════════════════════════
 // Colors
@@ -64,9 +71,35 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: FccViewModel by viewModels()
 
+    /** Notices the cable being pulled, so the UI never claims a dead link is connected. */
+    private val usbDetachReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                UsbManager.ACTION_USB_ACCESSORY_DETACHED ->
+                    viewModel.onUsbDetached(isAccessory = true, deviceName = null)
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    @Suppress("DEPRECATION")
+                    val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+                    viewModel.onUsbDetached(isAccessory = false, deviceName = device?.deviceName)
+                }
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         viewModel.init()
+
+        ContextCompat.registerReceiver(
+            this,
+            usbDetachReceiver,
+            IntentFilter().apply {
+                addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
+                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            },
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
         setContent {
             MaterialTheme(
@@ -81,7 +114,31 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // launchMode=singleTask: plugging the controller in while the app is
+        // already open lands here instead of in onCreate.
+        if (intent.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED) {
+            viewModel.onAccessoryAttached()
+        }
+    }
+
+    override fun onDestroy() {
+        try { unregisterReceiver(usbDetachReceiver) } catch (_: IllegalArgumentException) {}
+        super.onDestroy()
+    }
 }
+
+/** Shared page padding: clears the status bar on top and the bottom nav + gesture bar below. */
+@Composable
+private fun Modifier.pagePadding(): Modifier = this
+    .statusBarsPadding()
+    .padding(horizontal = 24.dp)
+    .padding(top = 24.dp)
+    .navigationBarsPadding()
+    .padding(bottom = BottomNavHeight + 24.dp)
 
 // ═══════════════════════════════════════════════════════════════════════
 // Root layout — 3-page pager (FCC / Log / About)
@@ -90,6 +147,14 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun AppRoot(viewModel: FccViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+
+    // Keep the screen on while the app holds the USB, so the repeat keeps running.
+    val view = LocalView.current
+    DisposableEffect(state.isConnected) {
+        view.keepScreenOn = state.isConnected
+        onDispose { view.keepScreenOn = false }
+    }
+
     val pagerState = rememberPagerState(initialPage = 0) { 3 }
     val scope = rememberCoroutineScope()
 
@@ -98,7 +163,7 @@ private fun AppRoot(viewModel: FccViewModel) {
         entrance.animateTo(1f, tween(700, easing = EaseOutCubic))
     }
 
-    BoxWithConstraints(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(
@@ -131,7 +196,7 @@ private fun AppRoot(viewModel: FccViewModel) {
         ) { page ->
             when (page) {
                 0 -> FccPage(state, viewModel)
-                1 -> LogPage(state)
+                1 -> LogPage(state, viewModel)
                 2 -> AboutPage()
             }
         }
@@ -152,15 +217,14 @@ private fun AppRoot(viewModel: FccViewModel) {
 
 @Composable
 private fun FccPage(state: AppState, viewModel: FccViewModel) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp)
-            .padding(top = BottomNavHeight + 32.dp),
+            .pagePadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(56.dp))
         AppHeader(state)
         Spacer(Modifier.height(28.dp))
         ConnectionPill(state)
@@ -183,7 +247,13 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                         Green
                     )
                     Spacer(Modifier.height(20.dp))
-                    GlowButton("Reconnect", Cyan) { viewModel.connect() }
+                    GlowButton("Open DJI Fly", Green) {
+                        if (!Launchers.openDjiApp(context)) {
+                            android.widget.Toast.makeText(context, "DJI Fly is not installed", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    GlowButton("Reconnect", Cyan, filled = false) { viewModel.connect() }
                 }
                 !state.isConnected -> {
                     BodyText(
@@ -195,11 +265,15 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                         "direct-to-drone mode."
                     )
                     Spacer(Modifier.height(20.dp))
-                    GlowButton("Connect", Cyan) { viewModel.connect() }
+                    GlowButton("Connect", Cyan, enabled = state.status != "connecting") { viewModel.connect() }
                 }
                 state.isFccEnabled -> {
+                    if (state.verdictText.isNotEmpty()) {
+                        VerdictLine(state.verdict, state.verdictText)
+                        Spacer(Modifier.height(16.dp))
+                    }
                     BodyText(
-                        "FCC applied. Re-applying every few seconds to hold it.\n\n" +
+                        "Re-sending every few seconds to hold it.\n\n" +
                         "DJI Fly can't use the controller while this app holds the USB — " +
                         "tap Release to hand the port back without unplugging the cable.",
                         Green
@@ -261,18 +335,50 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
 // ═══════════════════════════════════════════════════════════════════════
 
 @Composable
-private fun LogPage(state: AppState) {
+private fun LogPage(state: AppState, viewModel: FccViewModel) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp)
-            .padding(top = BottomNavHeight + 32.dp),
+            .pagePadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(56.dp))
         PageTitle("Activity Log", Icons.Outlined.History)
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(20.dp))
+
+        BodyText(
+            "Filing an issue? Tap Copy report and paste it as text — it has your app " +
+            "version, phone, Android version, USB device and every reply the controller sent.",
+            TextGray
+        )
+        Spacer(Modifier.height(16.dp))
+        Row(Modifier.fillMaxWidth()) {
+            Box(Modifier.weight(1f)) {
+                GlowButton("Copy report", Cyan) {
+                    Launchers.copyText(context, "FreeFCC USB report", viewModel.buildReport())
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Box(Modifier.weight(1f)) {
+                GlowButton("Share", Cyan, filled = false) {
+                    Launchers.shareText(context, "FreeFCC USB report", viewModel.buildReport())
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(Modifier.fillMaxWidth()) {
+            Box(Modifier.weight(1f)) {
+                GlowButton("Report an issue", Amber, filled = false) {
+                    Launchers.openUrl(context, Launchers.ISSUES_URL)
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Box(Modifier.weight(1f)) {
+                GlowButton("Clear", TextGray, filled = false) { viewModel.clearLog() }
+            }
+        }
+        Spacer(Modifier.height(20.dp))
 
         GlowCard {
             if (state.logMessages.isEmpty()) {
@@ -291,6 +397,11 @@ private fun LogPage(state: AppState) {
                 ) {
                     state.logMessages.forEachIndexed { index, entry ->
                         val color = when {
+                            entry.contains("No replies", true) ||
+                            entry.contains("rejected every", true) ||
+                            entry.contains("lost", true) ||
+                            entry.contains("disconnected", true) -> Red
+
                             entry.contains("enabled", true) ||
                             entry.contains("connected", true) ||
                             entry.contains("restored", true) -> Green
@@ -329,15 +440,14 @@ private fun LogPage(state: AppState) {
 
 @Composable
 private fun AboutPage() {
+    val context = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp)
-            .padding(top = BottomNavHeight + 32.dp),
+            .pagePadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(56.dp))
         PageTitle("About", Icons.Outlined.Info)
         Spacer(Modifier.height(28.dp))
 
@@ -389,24 +499,28 @@ private fun AboutPage() {
                 }
             }
             Spacer(Modifier.height(12.dp))
-            BodyText("Drones — universal profile covers ALL:", Cyan.copy(0.8f))
+            BodyText("Reported working by users:", Cyan.copy(0.8f))
             Spacer(Modifier.height(8.dp))
-            val drones = listOf(
-                "Mini 3 (the target of this build)",
-                "Mini 3 Pro / Mini 4 Pro / Mini 5 Pro",
-                "Mini 2 / Mini 2 SE / Mini 4K / Mini (Mavic Mini)",
-                "Air 3 / Air 3S / Mavic Air / Air 2 / Air 2S",
-                "Mavic 3 / Classic / Pro / Mavic 4 Pro",
-                "Mavic Pro series / Mavic 2 Pro/Zoom",
-                "Avata / Avata 2 / FPV / FPV 2 / Flip / Neo / Neo 2",
-                "Phantom 4 STD/ADV/PRO/PRO V2/MS / Inspire 2 / Spark"
-            )
-            drones.forEach {
+            listOf(
+                "Lito X1 + RC-N3",
+                "Neo 2 + RC-N3 (aircraft 01.00.0700, RC 01.00.0300)"
+            ).forEach {
                 Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                     Icon(Icons.Filled.Check, null, tint = Green, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(10.dp))
                     Text(it, color = TextGray, fontSize = 13.sp)
                 }
+            }
+            Spacer(Modifier.height(8.dp))
+            BodyText(
+                "Results depend on aircraft and controller firmware, and sometimes on the " +
+                "phone. DJI Fly resets the region when it reconnects. The full, current " +
+                "compatibility list is on GitHub — please add your result either way.",
+                TextGray
+            )
+            Spacer(Modifier.height(16.dp))
+            GlowButton("Compatibility list", Cyan, filled = false) {
+                Launchers.openUrl(context, Launchers.REPO_URL + "#community-reported-compatibility")
             }
         }
 
@@ -428,13 +542,13 @@ private fun AboutPage() {
             Spacer(Modifier.height(16.dp))
             DividerLine()
             Spacer(Modifier.height(16.dp))
-            InfoRow("Version", "2.2")
+            InfoRow("Version", BuildConfig.VERSION_NAME)
             Spacer(Modifier.height(12.dp))
             InfoRow("License", "AGPL-3.0")
             Spacer(Modifier.height(12.dp))
             InfoRow("Protocol", "DUMPL")
             Spacer(Modifier.height(12.dp))
-            InfoRow("Transport", "USB Accessory (AOA)")
+            InfoRow("Transport", "USB AOA / VCOM")
             Spacer(Modifier.height(12.dp))
             InfoRow("Server", "None (fully offline)")
         }
@@ -480,7 +594,7 @@ private fun AppHeader(state: AppState) {
         Spacer(Modifier.height(6.dp))
         Text(
             buildString {
-                append("v2.2")
+                append("v").append(BuildConfig.VERSION_NAME)
                 if (state.transportKind.isNotEmpty()) append(" · ${state.transportKind}")
             },
             color = TextDim, fontSize = 11.sp, fontWeight = FontWeight.Medium
@@ -583,7 +697,12 @@ private fun ModeBadge(state: AppState) {
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                if (active) "High-power region active" else "Default region",
+                when {
+                    !active -> "Default region"
+                    state.verdict == Verdict.OK -> "Accepted — confirm in DJI Fly"
+                    state.verdict == Verdict.ERROR -> "Sent, not confirmed"
+                    else -> "Sent — confirm in DJI Fly"
+                },
                 color = if (active) Green.copy(0.7f) else TextGray,
                 fontSize = 12.sp
             )
@@ -622,6 +741,29 @@ private fun ProgressDisplay(progress: Float, label: String) {
             color = TextGray, fontSize = 12.sp,
             fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium
         )
+    }
+}
+
+@Composable
+private fun VerdictLine(verdict: Verdict, text: String) {
+    val (color, icon) = when (verdict) {
+        Verdict.OK -> Green to Icons.Filled.CheckCircle
+        Verdict.WARN -> Amber to Icons.Filled.Warning
+        Verdict.ERROR -> Red to Icons.Filled.Error
+        Verdict.NONE -> TextGray to Icons.Filled.Info
+    }
+    Row(
+        verticalAlignment = Alignment.Top,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(color.copy(0.08f))
+            .border(1.dp, color.copy(0.3f), RoundedCornerShape(12.dp))
+            .padding(14.dp)
+    ) {
+        Icon(icon, null, tint = color, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(10.dp))
+        Text(text, color = color, fontSize = 13.sp, lineHeight = 19.sp)
     }
 }
 
@@ -712,6 +854,7 @@ private fun BottomNavBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .height(BottomNavHeight)
                 .padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
