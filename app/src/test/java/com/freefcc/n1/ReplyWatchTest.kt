@@ -33,6 +33,8 @@ class ReplyWatchTest {
         assertEquals(1, s.rejected)
         assertEquals(setOf(0x03, 0x09), s.responders)
         assertEquals(mapOf(0xE0 to 1), s.rejectCodes)
+        assertEquals(setOf((0x06 shl 8) or 0x72, (0x03 shl 8) or 0xF9), s.acceptedKeys)
+        assertEquals(setOf((0x09 shl 8) or 0x27), s.rejectedKeys)
         assertTrue(s.describe().startsWith("3 replies (2 ok, 1 rejected)"))
     }
 

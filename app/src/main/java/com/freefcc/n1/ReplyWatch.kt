@@ -28,7 +28,11 @@ class ReplyWatch {
         val rejected: Int,
         val looseOnly: Int,
         val responders: Set<Int>,
-        val rejectCodes: Map<Int, Int>
+        val rejectCodes: Map<Int, Int>,
+        /** cmdSet/cmdId keys that answered OK in this pass. */
+        val acceptedKeys: Set<Int>,
+        /** cmdSet/cmdId keys that answered with a non-zero result code. */
+        val rejectedKeys: Set<Int>
     ) {
         fun describe(): String {
             if (exact == 0 && looseOnly == 0) return "0 replies"
@@ -55,6 +59,8 @@ class ReplyWatch {
     private val keys = HashSet<Int>()
     private val responders = HashSet<Int>()
     private val rejectCodes = HashMap<Int, Int>()
+    private val acceptedKeys = HashSet<Int>()
+    private val rejectedKeys = HashSet<Int>()
     private var armed = false
     private var exact = 0
     private var ok = 0
@@ -64,6 +70,7 @@ class ReplyWatch {
     /** Starts a fresh pass. */
     fun arm() = synchronized(lock) {
         expected.clear(); keys.clear(); responders.clear(); rejectCodes.clear()
+        acceptedKeys.clear(); rejectedKeys.clear()
         exact = 0; ok = 0; rejected = 0; loose = 0
         armed = true
     }
@@ -98,8 +105,12 @@ class ReplyWatch {
                 expected.remove(p.seq)
                 exact++
                 responders.add(p.sender)
-                if (code == 0) ok++ else {
+                if (code == 0) {
+                    ok++
+                    acceptedKeys.add(key)
+                } else {
                     rejected++
+                    rejectedKeys.add(key)
                     rejectCodes[code] = (rejectCodes[code] ?: 0) + 1
                 }
                 kind = if (code == 0) "OK " else "REJ"
@@ -128,7 +139,11 @@ class ReplyWatch {
         }
         return synchronized(lock) {
             armed = false
-            Summary(exact, ok, rejected, loose, responders.toSet(), rejectCodes.toMap())
+            Summary(
+                exact, ok, rejected, loose,
+                responders.toSet(), rejectCodes.toMap(),
+                acceptedKeys.toSet(), rejectedKeys.toSet()
+            )
         }
     }
 

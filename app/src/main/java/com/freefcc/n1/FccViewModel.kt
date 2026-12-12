@@ -371,7 +371,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             log("FCC apply failed — writes failed")
             return
         }
-        val (verdict, text) = judge(result)
+        val (verdict, text) = VerdictPolicy.judge(result)
         update {
             copy(
                 status = "fcc_enabled",
@@ -387,22 +387,6 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         log("FCC commands sent — $text")
         log("Repeating every few seconds while connected")
         startFccRepeat()
-    }
-
-    /** What one apply heard back, summed over every pass. */
-    private data class ApplyResult(val replies: Int, val ok: Int, val rejected: Int, val looseOnly: Int)
-
-    private fun judge(r: ApplyResult): Pair<Verdict, String> = when {
-        r.replies == 0 && r.looseOnly == 0 ->
-            Verdict.ERROR to "No replies from the aircraft. Check the drone is on and linked to the controller, then re-apply."
-        r.replies == 0 ->
-            Verdict.WARN to "Replies came back but could not be matched to the frames sent. Check DJI Fly → Transmission."
-        r.rejected > 0 && r.ok == 0 ->
-            Verdict.ERROR to "The aircraft rejected every command (${r.rejected} rejections). This firmware may block the change."
-        r.rejected > 0 ->
-            Verdict.WARN to "${r.ok} accepted, ${r.rejected} rejected. Release the USB, open DJI Fly and check Transmission."
-        else ->
-            Verdict.OK to "${r.ok} commands accepted. Release the USB, open DJI Fly and check Transmission."
     }
 
     /**
@@ -466,9 +450,9 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      *
      * Returns null if nothing could be written at all.
      */
-    private fun applyFccInternal(): ApplyResult? = synchronized(sendLock) { applyLocked() }
+    private fun applyFccInternal(): ApplyCounts? = synchronized(sendLock) { applyLocked() }
 
-    private fun applyLocked(): ApplyResult? {
+    private fun applyLocked(): ApplyCounts? {
         val t = transport ?: return null
 
         val profile = try {
@@ -492,6 +476,9 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         var ok = 0
         var rejected = 0
         var looseOnly = 0
+        var radioOk = 0
+        var radioRejected = 0
+        val acceptedRadioKeys = LinkedHashSet<Int>()
 
         log("Sweeping ${passes.size} paths x ${profile.rounds} rounds @ ${profile.interFrameDelay}ms/frame")
 
@@ -506,6 +493,17 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             val s = replyWatch.collect(profile.readWindowMs)
             log("${pass.label}: ${s.describe()}")
             replies += s.exact; ok += s.ok; rejected += s.rejected; looseOnly += s.looseOnly
+            val passAccepted = s.acceptedKeys.filter { it in VerdictPolicy.RADIO_KEYS }
+            val passRejected = s.rejectedKeys.filter { it in VerdictPolicy.RADIO_KEYS }
+            radioOk += passAccepted.size
+            radioRejected += passRejected.size
+            acceptedRadioKeys += passAccepted
+            if (passAccepted.isNotEmpty()) {
+                log("${pass.label}: radio region accepted — ${passAccepted.sorted().joinToString { VerdictPolicy.name(it) }}")
+            }
+            if (passRejected.isNotEmpty()) {
+                log("${pass.label}: radio region rejected — ${passRejected.sorted().joinToString { VerdictPolicy.name(it) }}")
+            }
             // Prefer the path the aircraft said yes to; fall back to any reply.
             val score = if (s.exact > 0) s.ok * 1000 + s.exact else s.looseOnly
             if (score > bestOk) {
@@ -525,13 +523,21 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         val w = replyWatch.collect(profile.readWindowMs)
         log("WLM 0x51/04: ${w.describe()}")
         replies += w.exact; ok += w.ok; rejected += w.rejected; looseOnly += w.looseOnly
+        val wlmAccepted = w.acceptedKeys.filter { it in VerdictPolicy.RADIO_KEYS }
+        val wlmRejected = w.rejectedKeys.filter { it in VerdictPolicy.RADIO_KEYS }
+        radioOk += wlmAccepted.size
+        radioRejected += wlmRejected.size
+        acceptedRadioKeys += wlmAccepted
+        if (wlmAccepted.isNotEmpty()) {
+            log("WLM: radio region accepted — ${wlmAccepted.sorted().joinToString { VerdictPolicy.name(it) }}")
+        }
 
         preferredSender = bestSender
         if (bestOk > 0) {
             log("Best path: sender %02X — repeat will use it".format(bestSender))
         }
         if (!anyWrite) return null
-        return ApplyResult(replies, ok, rejected, looseOnly)
+        return ApplyCounts(replies, ok, rejected, looseOnly, radioOk, radioRejected, acceptedRadioKeys)
     }
 
     /**

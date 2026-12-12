@@ -131,8 +131,9 @@ If the USB cable is pulled, the app detects it and shows Disconnected.
 
    | Log shows | Meaning |
    |-----------|---------|
-   | Replies, all ok | The aircraft accepted the commands. If DJI Fly still shows CE, something reset it (usually DJI Fly). |
-   | Replies but rejected | The aircraft refused the change. |
+   | Radio frames accepted (`06:72`, `09:27`, `07:30`, `06:8C` or `51:04`) | The region commands were accepted. Other subsystems (camera, gimbal, flight controller) can reject their own frames; that does not undo the region switch. Check the Transmission graph. |
+   | Radio frames rejected | The aircraft refused the region commands. This is firmware dependent; file a report with the Log report. |
+   | Replies, none from the radio frames | The aircraft answered, but not the commands that switch the region. Check the Transmission graph and file a report. |
    | 0 replies on every path | The controller is not relaying to the aircraft. |
 
 ### Step 7: Hand the USB back to DJI Fly
@@ -174,7 +175,8 @@ Open the **Log** tab and tap **Copy report** (or **Share**). It produces a text 
 | "Controller not found" | Force-close DJI Fly. Use the **TOP** port. Try a different USB-C cable, or unplug and replug. |
 | "FCC apply failed" | The writes failed. Make sure the drone is on, then reconnect and apply again. |
 | **0 replies on every path** | The controller is not relaying to the aircraft. Check the aircraft is linked, try again, and file a report with firmware versions and the Log report. |
-| **Replies, but rejected** | The aircraft refused the change. This is firmware dependent; file a report with the Log report. |
+| **Radio frames rejected** | The aircraft refused the region commands. This is firmware dependent; file a report with the Log report. |
+| **Replies, none from the radio frames** | The aircraft answered, but not the commands that switch the region. Check the Log for `radio region` lines and file a report with firmware versions. |
 | Replies all ok but still CE | Something reset the region, usually DJI Fly on reconnect. Apply again, release USB, and check the Transmission graph. |
 | **Disconnected unexpectedly** | The app saw the USB device go away. Reseat the cable at both ends, check you are using the TOP port, and reconnect. |
 | DJI Fly won't connect after applying | Tap **Release USB for DJI Fly**. |
@@ -243,7 +245,7 @@ Every 2.5 s the app sends 2 keepalives to hold the RCLink session open:
 
 **Timing matters.** Frame 1 opens the service-mode window and frame 21 closes it. Everything between has to land inside it, so the profile uses a 30 ms inter-frame delay and one round takes about 0.65 s. Stretch it over several seconds and the radio silently stays on CE even though every write "succeeded".
 
-**One apply sweeps several paths.** Which sender byte and command the radio accepts varies across aircraft, controller and phone. Each apply sends the profile as `0x82`, then as `0x02`, then the single-command WLM switch, and counts replies for each so the Log shows which one answered. Replies are matched to sent frames by sequence number, and the return code in each reply decides ok versus rejected.
+**One apply sweeps several paths.** Which sender byte and command the radio accepts varies across aircraft, controller and phone. Each apply sends the profile as `0x82`, then as `0x02`, then the single-command WLM switch, and counts replies for each so the Log shows which one answered. Replies are matched to sent frames by sequence number, and the return code in each reply decides ok versus rejected. The verdict keys off the region commands (`06:72`, `09:27`, `07:30`, `06:8C`, `51:04`); a rejection from an unrelated target is logged but does not turn a working region switch into a warning.
 
 ### Profile format
 
