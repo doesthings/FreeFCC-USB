@@ -5,8 +5,9 @@
 ### Open-source FCC unlock for DJI RC-N1 / RC-N2 / RC-N3 controllers
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square)](LICENSE)
+[![CI](https://github.com/doesthings/FreeFCC-USB/actions/workflows/ci.yml/badge.svg)](https://github.com/doesthings/FreeFCC-USB/actions/workflows/ci.yml)
 
-A free and open-source Android app that unlocks FCC mode on DJI drones when you're using an **RC-N1, RC-N2, or RC-N3 controller** — the controllers without a screen that connect to your phone via USB cable. If you keep losing signal on your Mini 3 in CE mode, this switches the radio to FCC mode for higher power and more range. No server. No license. No tracking. Just raw DUMPL commands from a JSON profile file.
+A free and open-source Android app that switches DJI drones from CE to FCC mode when you use an **RC-N1, RC-N2, or RC-N3 controller** (the controllers without a screen that connect to your phone by USB cable). FCC mode allows higher radio power and more range. No server. No license. No tracking. Just DUML commands from a JSON profile file.
 
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20this%20project-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/freefcc)
 
@@ -30,7 +31,7 @@ A free and open-source Android app that unlocks FCC mode on DJI drones when you'
 
 ## Support this project
 
-If FreeFCC USB helped you out, please consider buying me a coffee. It helps cover server costs and keeps development going.
+If FreeFCC USB helped you out, please consider buying me a coffee. It supports development and the test hardware needed to try new drones and firmware.
 
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20coffee-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/freefcc)
 
@@ -40,166 +41,110 @@ If FreeFCC USB helped you out, please consider buying me a coffee. It helps cove
 
 ---
 
-> ## ⚠️ Untested on real hardware
->
-> This app has **not been tested on a real drone yet**. The DUMPL frames are based on the publicly documented [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) protocol. If you test it, please [open an issue](https://github.com/doesthings/FreeFCC-USB/issues) and let me know the result.
+## What this does
 
----
+In a CE region the radio is capped at about 0.5 W on 2.4 GHz; FCC mode allows about 2 W. If you fly with a stock **RC-N1/N2/N3** and lose signal early, this app asks the aircraft to switch its radio region from CE to FCC over the USB cable between your phone and the controller.
 
-## What this fixes
-
-If you're flying a **Mini 3** (or any DJI drone) with the stock **RC-N1** controller in a CE region, you've probably noticed the signal drops out well before the advertised range. CE mode caps the radio power at 0.5W on 2.4GHz; FCC mode allows 2W. That's a 4x power difference.
-
-This app switches the radio from CE to FCC mode over the USB cable between your phone and the RC-N1/RC-N2/RC-N3.
-
-> **For smart controllers** (RC2, RC Pro, RC Plus — the ones with a built-in screen) — use [FreeFCC](https://github.com/doesthings/FreeFCC) instead. That app runs directly on the controller and connects via TCP.
-
-## Why other free tools don't work on the Mini 3
-
-Other free FCC tools do not work on the Mini 3 for **two reasons**:
-
-### 1. Wrong USB transport
-
-Other tools use USB host mode (the phone is the USB host, the RC is a device). But the Mini 3's RC-N1 firmware only accepts DUMPL commands over **Android Open Accessory (AOA) mode** — where the RC is the USB host and the phone is the accessory.
-
-**FreeFCC USB uses AOA accessory mode** — the RC-N1 presents as a USB accessory with `manufacturer="DJI"`, the app calls `UsbManager.openAccessory()` to get a `ParcelFileDescriptor`, and reads/writes raw DUMPL bytes via `FileInputStream`/`FileOutputStream`.
-
-### 2. Incomplete frame sequence
-
-Other tools send only **2 hardcoded byte arrays** — a fragment of the full FCC unlock sequence. One is just frame 9 of 21 (the 2.4GHz power limit write). It's missing the service-mode handshake, the region commit, and the 5.8GHz power limit.
-
-The Mini 3's firmware requires the **full 21-frame sequence**: enter service mode → set region to FCC → write both band power limits → commit → exit service mode.
-
-**FreeFCC USB sends the complete 21-frame universal profile**, wrapped in the RCLink envelope that the RC-N1's AOA parser expects, with a bootstrap handshake and keepalive frames to keep the session alive.
-
-## How the USB connection works
-
-The RC-N1 has **two USB-C ports** that work differently:
-
-| Port | What it does | USB mode | Used for |
-|------|-------------|----------|----------|
-| **TOP port** (phone cradle) | DJI Fly connects here for video/telemetry/flight | **AOA accessory** (RC is host, phone is accessory) | FCC patch + normal flight |
-| **BOTTOM port** (charging) | Charging and service access | USB host mode (phone is host, RC is device) | Charging only on Mini 3 |
-
-**For the Mini 3, the FCC patch must be sent through the TOP port** using AOA accessory mode. This is the same port you normally use for DJI Fly — but you need to **close DJI Fly first** because Android only allows one app at a time to hold the USB accessory.
-
-The app:
-1. Opens the AOA accessory on the TOP port
-2. Sends a **bootstrap handshake** (2 frames) to initialize the DUMPL command session
-3. Sends **keepalive frames** every 2.5s to keep the session alive
-4. Sends the **21-frame FCC unlock sequence**, each wrapped in an RCLink envelope
-5. The RC-N1 forwards the commands to the drone over the radio link
+> **For smart controllers** (RC2, RC Pro, RC Plus, the ones with a built-in screen) use [FreeFCC](https://github.com/doesthings/FreeFCC) instead. That app runs directly on the controller.
 
 ## Features
 
 | Feature | Description |
 |---------|-------------|
-| **FCC Unlock** | Switches the radio from CE to FCC mode for higher power and more channels |
-| **CE Restore** | Reset to factory region (or just reboot the controller) |
-| **Auto-FCC** | Toggle to automatically connect and apply FCC every time the app opens |
+| **FCC Unlock** | Switches the radio from CE to FCC mode |
+| **Verdict** | After applying, reports what the aircraft answered (replies, accepted/rejected) |
+| **CE Restore** | Reset to the factory region (or just power cycle) |
+| **Auto-FCC** | Applies automatically when the app opens, or when the controller is plugged in while this app is the USB handler |
+| **Diagnostic report** | Log tab: **Copy report** / **Share** for pasting into issues |
 | **Offline** | Everything runs locally. No internet, no server, no tracking |
 | **Open Profile** | The command frames are a plain JSON file you can inspect and edit |
-| **No License** | No activation, no trial, no tracking, no server contact |
 
-## Compatibility
+## Community-reported compatibility
 
-**Designed for: USB-cabled controllers without a screen (RC-N1, RC-N2, RC-N3) + phone/tablet.**
+These come from user reports on [GitHub issues](https://github.com/doesthings/FreeFCC-USB/issues). They are reports, not guarantees. Results depend on aircraft and controller firmware, and possibly on the phone and ROM. Please file a [works report](https://github.com/doesthings/FreeFCC-USB/issues/new?template=works_report.yml) or a [bug report](https://github.com/doesthings/FreeFCC-USB/issues/new?template=bug_report.yml) either way; both help.
 
-| Controller | Transport | Status |
-|------------|-----------|--------|
-| **RC-N1** (TOP port, AOA) | USB Accessory (AOA) | Untested — should work |
-| **RC-N2** (TOP port, AOA) | USB Accessory (AOA) | Untested — should work |
-| **RC-N3** (TOP port, AOA) | USB Accessory (AOA) | Untested — should work |
+| Aircraft + controller | Status | Notes |
+|-----------------------|--------|-------|
+| Lito X1 + RC-N3 | ✅ Works | RC FW 01.00.0200, aircraft FW 01.00.0400 ([#9](https://github.com/doesthings/FreeFCC-USB/issues/9), [#11](https://github.com/doesthings/FreeFCC-USB/issues/11), [PR #15](https://github.com/doesthings/FreeFCC-USB/pull/15)). ⚠️ One report says it stopped working after aircraft FW 01.00.0600 ([#20](https://github.com/doesthings/FreeFCC-USB/issues/20)). |
+| Neo 2 + RC-N3 | ✅ Works / mixed | Works on aircraft FW 01.00.0700, RC FW 01.00.0300 ([#21](https://github.com/doesthings/FreeFCC-USB/issues/21), [#17](https://github.com/doesthings/FreeFCC-USB/issues/17)). Mixed results on other firmware ([#13](https://github.com/doesthings/FreeFCC-USB/issues/13), [#18](https://github.com/doesthings/FreeFCC-USB/issues/18)). |
+| Mini 4 Pro | ✅ / ❌ | One report works on a Xiaomi 9 (Android 12); the same user reports failure on a Xiaomi 13 (HyperOS, Android 16) ([#3](https://github.com/doesthings/FreeFCC-USB/issues/3)). Phone or ROM may matter. |
+| Mini 3 / Mini 3 Pro + RC-N1 | ❌ Not confirmed | ([#2](https://github.com/doesthings/FreeFCC-USB/issues/2), [#5](https://github.com/doesthings/FreeFCC-USB/issues/5), [#14](https://github.com/doesthings/FreeFCC-USB/issues/14)) |
+| Mini 5 Pro + RC-N3 | ❌ Not confirmed | RC-N3 FW 01.00.0400 reports zero responses ([#1](https://github.com/doesthings/FreeFCC-USB/issues/1), [#6](https://github.com/doesthings/FreeFCC-USB/issues/6), [#10](https://github.com/doesthings/FreeFCC-USB/issues/10), [#16](https://github.com/doesthings/FreeFCC-USB/issues/16)). |
+| Lito 1 + RC-N2 | ❌ / mixed | ([#11](https://github.com/doesthings/FreeFCC-USB/issues/11)) |
+| Air 3 + RC-N2 | ❌ One report | No details given ([#19](https://github.com/doesthings/FreeFCC-USB/issues/19)). |
+| Mavic Mini (original) + its own controller | ❓ Untested | ([#7](https://github.com/doesthings/FreeFCC-USB/issues/7)) |
+| Everything else | ❓ No reports yet | Please file a report either way. |
 
-**The FCC profile is universal** — the same 21-frame DUMPL sequence works on every DJI aircraft:
+## Known limitations
 
-| Drone | FCC |
-|-------|-----|
-| **Mini 3** | ✅ |
-| Mini 3 Pro / Mini 4 Pro / Mini 5 Pro | ✅ |
-| Mini 2 / Mini 2 SE / Mini 4K / Mini (Mavic Mini) | ✅ |
-| Air 3 / Air 3S / Mavic Air / Air 2 / Air 2S | ✅ |
-| Mavic 3 / Classic / Pro / Mavic 4 Pro | ✅ |
-| Mavic Pro series / Mavic 2 Pro/Zoom | ✅ |
-| Avata / Avata 2 / FPV Racer / FPV Racer 2 / Flip / Neo / Neo 2 | ✅ |
-| Phantom 4 STD/ADV/PRO/PRO V2/MS / Inspire 2 / Spark | ✅ |
+- **DJI Fly resets the region to CE** when it (re)connects to the controller. Apply FCC, then use **Release USB for DJI Fly**, and re-apply if the signal graph shows CE.
+- **The AOA USB port is exclusive.** Only one app at a time can hold the accessory. Force-stop DJI Fly before connecting, and use **Release USB for DJI Fly** to hand it back.
+- **Some aircraft drop back to CE when the home point is set** on GPS lock. Re-apply once you have GPS.
+- **FCC is RAM-only.** It reverts on power cycle of the aircraft/controller; repeat the steps every flight.
+- **Newer firmware may block it.** Firmware updates can change what the aircraft accepts.
 
 ## Step-by-step tutorial
-
-> **Important:** You need to repeat these steps every time you turn on the drone and/or remote. FCC mode is a RAM-only setting — it reverts to the factory region on power cycle.
 
 ### What you need
 
 - An Android phone or tablet (Android 7.0+)
 - A USB-C cable
-- Your DJI drone with RC-N1, RC-N2, or RC-N3 controller
-- The FreeFCC USB app (download from [releases](https://github.com/doesthings/FreeFCC-USB/releases))
+- Your DJI drone with an RC-N1, RC-N2, or RC-N3 controller
+- The FreeFCC USB APK from the [releases page](https://github.com/doesthings/FreeFCC-USB/releases)
 
 ### Step 1: Install the app
 
-1. Download the `FreeFCC-USB.apk` from the [releases page](https://github.com/doesthings/FreeFCC-USB/releases)
-2. Install it on your Android phone (you may need to enable "Install unknown apps" in your security settings)
+Download the APK from the releases page and install it (you may need to allow "Install unknown apps").
 
 ### Step 2: Power on the drone and controller
 
-1. Turn on the drone
-2. Turn on the RC-N1/RC-N2/RC-N3 controller
-3. Wait a few seconds for them to connect (the controller's status LED should turn green)
+Turn on the drone, then the controller. Wait a few seconds for them to link.
 
 ### Step 3: Close DJI Fly
 
-**This is critical.** Android only allows one app at a time to hold the USB accessory connection. If DJI Fly is running (even in the background), it will claim the accessory and our app won't be able to write.
+Android lets only one app hold the USB accessory. If DJI Fly is running, even in the background, this app cannot connect.
 
-1. Go to **Settings → Apps → DJI Fly → Force Stop**
-2. Make sure DJI Fly is completely closed (not just swiped from recents)
+1. Settings, Apps, DJI Fly, **Force Stop**.
 
 ### Step 4: Connect to the TOP USB port
 
-1. Take your USB-C cable
-2. Connect one end to your phone
-3. Connect the other end to the **TOP USB-C port** of the controller (the one in the phone cradle where you normally plug in for DJI Fly)
-
-> **Why the TOP port?** The TOP port is where the RC-N1 presents as an AOA USB accessory. The BOTTOM port is for charging and uses a different USB mode. The Mini 3's firmware only accepts DUMPL commands over the AOA accessory connection on the TOP port.
+Plug the cable into your phone and the **TOP USB-C port** of the controller (the one in the phone cradle, where you normally plug in for DJI Fly). The bottom port is for charging and does not accept the commands.
 
 ### Step 5: Open FreeFCC USB and connect
 
-1. Open the FreeFCC USB app on your phone
-2. Tap the **Connect** button
-3. If prompted, grant USB permission (a dialog will appear — tap "Allow")
-4. The connection status should change to "Connected" (green indicator)
+1. Open the app and tap **Connect**. Grant the USB permission dialog if shown.
+2. The status should change to "Connected". If the controller was plugged in while this app is the USB handler, Auto-FCC may already start.
 
-> **If it says "Controller not found":** Make sure DJI Fly is force-closed. Make sure you're plugged into the **TOP** port. Try unplugging and replugging the USB cable.
+If the USB cable is pulled, the app detects it and shows Disconnected.
 
 ### Step 6: Enable FCC mode
 
-1. Once connected, tap the **Enable FCC Mode** button
-2. Wait for the progress bar to complete. Each apply sweeps every command path
-   that is known to work on some hardware, then keeps re-applying in the
-   background
-3. You should see a green checkmark and "FCC applied"
-4. Open the **Log** tab and look for a line like `profile@82: 3 responses`. That
-   tells you which path your controller answered on — worth including if you
-   file an issue
+1. Tap **Enable FCC Mode** and wait for the progress bar.
+2. The app reports a verdict based on the replies it received. Replies are matched to the exact frames sent (by sequence number), and "ok" or "rejected" comes from the return code in each reply.
+3. Open the **Log** tab. Lines look like:
+
+   ```
+   profile@82: 21 replies (21 ok, 0 rejected) from 03,09,12
+   ```
+
+   How to read it:
+
+   | Log shows | Meaning |
+   |-----------|---------|
+   | Replies, all ok | The aircraft accepted the commands. If DJI Fly still shows CE, something reset it (usually DJI Fly). |
+   | Replies but rejected | The aircraft refused the change. |
+   | 0 replies on every path | The controller is not relaying to the aircraft. |
 
 ### Step 7: Hand the USB back to DJI Fly
 
-Tap **Release USB for DJI Fly**. While this app holds the USB accessory, DJI Fly
-cannot connect to the controller — the accessory is exclusive to one app at a
-time. Releasing hands the port back without unplugging the cable.
+Tap **Release USB for DJI Fly**, then **Open DJI Fly**. Keep the cable in the TOP port. Background re-apply stops on release; if the radio flips back to CE, reconnect and apply again.
 
-> Background repeat stops when you release. If the radio flips back to CE, tap
-> **Reconnect** and apply again.
+### Step 8: Verify in DJI Fly
 
-### Step 8: Open DJI Fly and verify
+Open the **Transmission** tab and look at the signal bar around -90 dBm:
 
-1. **Keep the USB cable connected to the TOP port** (don't switch ports)
-2. Open DJI Fly
-3. Go to the **Transmission** tab (the satellite/signal icon)
-4. Look at the horizontal signal bar around -90 dBm:
-   - If it lines up with the **1km mark**, your drone is still in **CE mode** (it didn't work)
-   - If it falls **below** the 1km mark (the signal extends further), your drone is in **FCC mode** ✅
-
-Check the images below for reference:
+- Lined up with the **1 km** mark: still **CE**.
+- Past the 1 km mark (signal extends further): **FCC**.
 
 <table>
 <tr>
@@ -216,87 +161,79 @@ Check the images below for reference:
 </tr>
 </table>
 
-### Step 9: Fly!
+To revert, tap "Stop FCC Mode" or power cycle the controller and drone.
 
-If the signal graph shows FCC mode, you're done. Go fly and enjoy the extra range.
+### Reporting results
 
-> **To revert to CE mode:** Either tap "Stop FCC Mode" in the app, or simply power cycle the controller and drone — FCC mode is RAM-only and reverts to the factory region on reboot.
+Open the **Log** tab and tap **Copy report** (or **Share**). It produces a text report with the app version, phone, Android version, USB device and the full log. Paste it into a [GitHub issue](https://github.com/doesthings/FreeFCC-USB/issues/new/choose) as text.
 
 ### Troubleshooting
 
 | Problem | Solution |
-|---------|---------|
-| "Controller not found" | **Force-close DJI Fly** (Settings → Apps → DJI Fly → Force Stop). Make sure you're on the **TOP** port. Try a different USB-C cable. |
-| "FCC apply failed" | The DUMPL writes failed. Make sure the drone is powered on. Try disconnecting and reconnecting, then tap Connect again. |
-| "Patched but still in CE mode" | Apply again — some combinations take it on the second pass. Then check the **Log** tab: if every path shows `0 responses`, the controller is not relaying to the aircraft, which is different from FCC being rejected. Please [open an issue](https://github.com/doesthings/FreeFCC-USB/issues) with your drone model, controller model, firmware versions, and those log lines. |
-| DJI Fly won't connect after applying | Tap **Release USB for DJI Fly**. Only one app can hold the USB accessory at a time. |
-| Back in CE mode after going outside | Some aircraft reset the region when they set the home point on GPS lock. Reconnect and apply again once you have GPS. |
-| USB permission dialog doesn't appear | Unplug and replug the USB cable. Or go to Settings → Apps → FreeFCC USB → Permissions. |
-| DJI Fly keeps auto-launching | Go to Settings → Apps → DJI Fly → Open by default → Clear defaults. |
-
----
-
-## Support
-
-If FreeFCC USB helped you out, please consider starring the repo and buying me a coffee.
-
-<div align="center">
-
-[![Star on GitHub](https://img.shields.io/badge/Star%20on%20GitHub-%E2%AD%90-yellow?style=for-the-badge&logo=github)](https://github.com/doesthings/FreeFCC-USB)
-
-[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20coffee-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/freefcc)
-
-</div>
+|---------|----------|
+| "Controller not found" | Force-close DJI Fly. Use the **TOP** port. Try a different USB-C cable, or unplug and replug. |
+| "FCC apply failed" | The writes failed. Make sure the drone is on, then reconnect and apply again. |
+| **0 replies on every path** | The controller is not relaying to the aircraft. Check the aircraft is linked, try again, and file a report with firmware versions and the Log report. |
+| **Replies, but rejected** | The aircraft refused the change. This is firmware dependent; file a report with the Log report. |
+| Replies all ok but still CE | Something reset the region, usually DJI Fly on reconnect. Apply again, release USB, and check the Transmission graph. |
+| **Disconnected unexpectedly** | The app saw the USB device go away. Reseat the cable at both ends, check you are using the TOP port, and reconnect. |
+| DJI Fly won't connect after applying | Tap **Release USB for DJI Fly**. |
+| Back in CE after going outside | Some aircraft reset on home point lock. Reconnect and apply again once GPS is locked. |
+| USB permission dialog doesn't appear | Unplug and replug. Or check Settings, Apps, FreeFCC USB, Permissions. |
+| DJI Fly keeps auto-launching | Settings, Apps, DJI Fly, Open by default, Clear defaults. |
 
 ---
 
 ## How It Works
 
-The app sends DUMPL commands to the controller over the USB cable using **Android Open Accessory (AOA) mode**. DUMPL is DJI's internal command protocol, publicly documented in the [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) project.
+The app sends DUML commands to the controller over USB using **Android Open Accessory (AOA) mode**. DUML is DJI's command protocol, publicly documented in the [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) project.
 
-### USB Accessory Mode (AOA)
+### USB transport
 
-The RC-N1/RC-N2/RC-N3 uses the Android Open Accessory protocol. In this mode:
-- The **controller is the USB host** (it initiates the AOA handshake)
-- The **phone is the USB accessory** (it enters accessory mode)
-- The app calls `UsbManager.openAccessory()` to get a `ParcelFileDescriptor`
-- Raw DUMPL bytes are written via `FileOutputStream` and read via `FileInputStream`
+The RC-N1/N2/N3 has two USB-C ports:
+
+| Port | USB mode | Used for |
+|------|----------|----------|
+| **TOP** (phone cradle) | AOA accessory (controller is host, phone is accessory) | DJI Fly, and this app |
+| **BOTTOM** (charging) | Phone is host, controller is device | Charging |
+
+The commands need to go through the **top port** in AOA mode. The app calls `UsbManager.openAccessory()`, gets a `ParcelFileDescriptor`, and reads/writes raw bytes with `FileInputStream`/`FileOutputStream`. The controller forwards the commands to the aircraft over the radio link. Direct USB to the drone (VCOM) is also supported for aircraft that expose it.
+
+The full **21-frame sequence** is needed (enter service mode, set region, write both band power limits, commit, exit service mode); a partial sequence does not take effect.
 
 ### RCLink envelope
 
-DUMPL frames are not sent raw — each frame is wrapped in an 8-byte RCLink envelope:
+Frames are not sent raw. Each DUML frame is wrapped in an 8-byte RCLink envelope:
 
 ```
-[0x55][0xCC][0x49][0x57][4-byte LE length][DUMPL frame bytes...]
+[0x55][0xCC][0x49][0x57][4-byte LE length][DUML frame bytes...]
 ```
 
-The RC-N1's AOA parser expects this envelope format. The magic bytes `0x55 0xCC` signal an RCLink frame, followed by route bytes `0x49 0x57` ("IW"), the payload length, and the inner DUMPL frame.
+`0x55 0xCC` marks an RCLink frame, `0x49 0x57` ("IW") are route bytes (updated from received frames), then the payload length and the inner DUML frame. Incoming data is split and CRC-checked by the RX stream parser.
 
 ### Bootstrap handshake
 
-Immediately after opening the AOA accessory, the app sends 2 bootstrap frames:
-1. **CONN_BOOTSTRAP_3100** — destination component 0x1F, payload `{0x00, 0x00, 0x01}`
-2. **CONN_BOOTSTRAP_0000** — destination component 0x00 (broadcast), payload `{0x00, 0x00, 0x01}`
+Right after opening the accessory the app sends 2 bootstrap frames:
+1. **CONN_BOOTSTRAP_3100**: destination 0x1F, payload `{0x00, 0x00, 0x01}`
+2. **CONN_BOOTSTRAP_0000**: destination 0x00 (broadcast), payload `{0x00, 0x00, 0x01}`
 
-These initialize the DUMPL command session. Without this handshake, the controller ignores all subsequent commands.
+Without this the controller ignores later commands.
 
 ### Keepalive frames
 
-The app sends 2 keepalive frames every 2.5 seconds to keep the RCLink session alive:
+Every 2.5 s the app sends 2 keepalives to hold the RCLink session open:
 - Destination 0x06, cmd_set=6, cmd_id=0x77, payload `{0x01, 0x01, 0x00, 0xFF, 0xFF, 0x20, 0x00, 0x00}`
 - Destination 0x0E, same payload
 
-Without these keepalives, the controller may drop the session before the FCC sequence completes.
+### FCC profile
 
-### FCC Profile
+21 frames sent in 2 rounds, each in the RCLink envelope:
 
-21 frames sent in 2 rounds, each wrapped in the RCLink envelope:
-
-1. Enter service mode (AUTOTEST → SVO)
+1. Enter service mode (AUTOTEST to SVO)
 2. Set radio region to FCC
 3. Write flight-controller region parameters
 4. Set country codes
-5. Set 2.4GHz and 5.8GHz channel groups
+5. Set 2.4 GHz and 5.8 GHz channel groups
 6. Set OFDM power limits for both bands
 7. Write WIFI channel map and flags
 8. Toggle flight-controller parameters
@@ -304,24 +241,13 @@ Without these keepalives, the controller may drop the session before the FCC seq
 10. Commit the region change
 11. Exit service mode
 
-The same 21 frames go to every DJI aircraft model — the profile is universal.
+**Timing matters.** Frame 1 opens the service-mode window and frame 21 closes it. Everything between has to land inside it, so the profile uses a 30 ms inter-frame delay and one round takes about 0.65 s. Stretch it over several seconds and the radio silently stays on CE even though every write "succeeded".
 
-**Timing matters.** Frame 1 opens the service-mode window and frame 21 closes it.
-Everything in between has to land inside that window, which is why the profile
-uses a 30ms inter-frame delay — one round takes about 0.65s. Stretch the sequence
-out over several seconds and the radio silently stays on CE even though every
-write "succeeded".
+**One apply sweeps several paths.** Which sender byte and command the radio accepts varies across aircraft, controller and phone. Each apply sends the profile as `0x82`, then as `0x02`, then the single-command WLM switch, and counts replies for each so the Log shows which one answered. Replies are matched to sent frames by sequence number, and the return code in each reply decides ok versus rejected.
 
-**One apply sweeps several paths.** Which sender byte and which command the radio
-accepts turns out to vary across aircraft, controller and phone. Rather than
-guessing, each apply sends the profile as `0x82`, then as `0x02`, then the
-single-command WLM switch, and counts responses for each so the Log tab shows
-which one your hardware answered on. Passes are independent, so a path your
-hardware ignores costs nothing but its own runtime.
+### Profile format
 
-### Profile Format
-
-The profile is a JSON file in `app/src/main/assets/profiles/fcc.json`:
+The profile is a JSON file at `app/src/main/assets/profiles/fcc.json`:
 
 ```json
 { "s": 16, "i": 88, "d": 18, "p": "030100", "note": "Enter service mode" }
@@ -335,9 +261,7 @@ The profile is a JSON file in `app/src/main/assets/profiles/fcc.json`:
 | `p` | Payload as hex string (sent as raw bytes) |
 | `note` | Plain English description |
 
-You can open this file in any text editor, read every byte that gets sent, and modify it if you want.
-
-## Project Structure
+## Project structure
 
 ```
 app/src/main/
@@ -346,9 +270,12 @@ app/src/main/
     ce_restore.json   1 frame, reset to factory region
   java/com/freefcc/n1/
     DumplBuilder.kt     Frame builder (CRC-8/16 tables)
-    DumplTransport.kt   AOA accessory transport + RCLink envelope + TX thread + keepalives
+    DumlStreamParser.kt RX stream parser: splits RCLink envelopes / DUML frames, validates CRCs
+    DumplTransport.kt   AOA + VCOM transports, RCLink envelope, TX thread, keepalives
+    ReplyWatch.kt       Matches replies to sent frames (seq + command), ok vs rejected
     ProfileLoader.kt    JSON profile loader
     FccViewModel.kt     State management + bootstrap handshake + FCC logic
+    Launchers.kt        Open DJI Fly, copy/share the diagnostic report
     MainActivity.kt     Compose UI
   res/
     drawable/         Launcher icon (vector)
@@ -359,17 +286,21 @@ app/src/main/
 
 ## Building
 
-Requirements: Java 17+, Android SDK 35.
+Requirements: JDK 17+, Android SDK 35.
 
-```powershell
-java -classpath gradle\wrapper\gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain assembleRelease --no-daemon
+```bash
+./gradlew assembleDebug          # Linux / macOS
+gradlew.bat assembleDebug        # Windows
+./gradlew testDebugUnitTest      # unit tests
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for project conventions.
 
 ## License
 
 AGPL-3.0. See [LICENSE](LICENSE).
 
-The DUMPL protocol implementation is based on the publicly documented [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) project (GPL-3.0).
+The DUML protocol implementation is based on the publicly documented [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) project (GPL-3.0).
 
 ## Contact
 
