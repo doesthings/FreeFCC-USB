@@ -1,0 +1,89 @@
+name: Doesn't work / bug
+description: FCC did not apply, the app misbehaved, or something else is broken.
+title: "[Bug] <drone> + <controller>: <short summary>"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Firmware versions matter a lot for this app, so please fill in every field. Reports without a diagnostic report are very hard to act on.
+  - type: input
+    id: app_version
+    attributes:
+      label: App version
+      description: Shown in the app, or on the release you installed.
+      placeholder: "2.3"
+    validations:
+      required: true
+  - type: input
+    id: drone
+    attributes:
+      label: Drone model
+      placeholder: "Mini 4 Pro"
+    validations:
+      required: true
+  - type: input
+    id: aircraft_fw
+    attributes:
+      label: Aircraft firmware
+      description: DJI Fly > Safety / About > aircraft firmware version.
+      placeholder: "01.00.0400"
+    validations:
+      required: true
+  - type: dropdown
+    id: controller
+    attributes:
+      label: Controller
+      options:
+        - RC-N1
+        - RC-N2
+        - RC-N3
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: controller_fw
+    attributes:
+      label: Controller firmware
+      placeholder: "01.00.0300"
+    validations:
+      required: true
+  - type: input
+    id: fly_version
+    attributes:
+      label: DJI Fly version
+      placeholder: "1.17.0"
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone model, Android version and ROM
+      placeholder: "Xiaomi 13, Android 16, HyperOS"
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection method
+      options:
+        - RC top port (AOA accessory)
+        - Direct to drone over USB
+    validations:
+      required: true
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead? Did the Signal graph in DJI Fly change?
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostic_report
+    attributes:
+      label: Diagnostic report
+      description: |
+        In the app open the **Log** tab and tap **Copy report**, then paste it here as text. Please do not use screenshots; they cannot be searched or copied.
+      render: text
+    validations:
+      required: true

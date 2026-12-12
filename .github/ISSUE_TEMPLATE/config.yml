@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Using RC2 / RC Pro / RC Plus? Use FreeFCC instead
+    url: https://github.com/doesthings/FreeFCC
+    about: This app is for USB-cabled controllers without a screen (RC-N1/N2/N3). Smart controllers use the FreeFCC app, which runs on the controller itself.
