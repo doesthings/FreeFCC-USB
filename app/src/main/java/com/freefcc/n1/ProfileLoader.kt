@@ -4,6 +4,17 @@ import android.content.Context
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicInteger
 
+/** One explicit apply. Never persist the experimental path as an automatic action. */
+enum class UsbMode(val label: String, val repeatAllowed: Boolean) {
+    CLASSIC("Classic", true),
+    NEW_FW("New FW", false);
+
+    fun profile(base: ProfileLoader.Profile): ProfileLoader.Profile = when (this) {
+        CLASSIC -> base
+        NEW_FW -> base.copy(interFrameDelay = 150, interRoundDelay = 400, readWindowMs = 80)
+    }
+}
+
 /**
  * Loads DUMPL command profiles from JSON files in `app/src/main/assets/profiles/`.
  */

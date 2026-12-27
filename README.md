@@ -119,7 +119,9 @@ If the USB cable is pulled, the app detects it and shows Disconnected.
 
 ### Step 6: Enable FCC mode
 
-1. Tap **Enable FCC Mode** and wait for the progress bar.
+**2.5 beta:** If an update changed your results, turn off Auto-FCC before connecting and use **Apply New FW** instead of Classic. This is a manual test through the controller’s top USB port only. It takes about 15 seconds and does not repeat in the background. It is not confirmed on hardware. Compare Transmission before and after USB handoff, with the aircraft on the ground. Include both firmware versions and the Log report when sharing results.
+
+1. For the usual path, tap **Enable FCC Mode · Classic** and wait for the progress bar.
 2. The app reports a verdict based on the replies it received. Replies are matched to the exact frames sent (by sequence number), and "ok" or "rejected" comes from the return code in each reply.
 3. Open the **Log** tab. Lines look like:
 
@@ -131,10 +133,11 @@ If the USB cable is pulled, the app detects it and shows Disconnected.
 
    | Log shows | Meaning |
    |-----------|---------|
-   | Radio frames accepted (`06:72`, `09:27`, `07:30`, `06:8C` or `51:04`) | The region commands were accepted. Other subsystems (camera, gimbal, flight controller) can reject their own frames; that does not undo the region switch. Check the Transmission graph. |
+   | Radio frames accepted | The radio acknowledged a command. This does not prove a region or power change. Check the Transmission graph. |
+   | Mixed radio replies | At least one radio command was accepted and another was rejected. The result is unconfirmed. |
    | Radio frames rejected | The aircraft refused the region commands. This is firmware dependent; file a report with the Log report. |
    | Replies, none from the radio frames | The aircraft answered, but not the commands that switch the region. Check the Transmission graph and file a report. |
-   | 0 replies on every path | The controller is not relaying to the aircraft. |
+   | 0 replies on every path | No matching reply arrived in time. Check the connection. |
 
 ### Step 7: Hand the USB back to DJI Fly
 
@@ -243,9 +246,9 @@ Every 2.5 s the app sends 2 keepalives to hold the RCLink session open:
 10. Commit the region change
 11. Exit service mode
 
-**Timing matters.** Frame 1 opens the service-mode window and frame 21 closes it. Everything between has to land inside it, so the profile uses a 30 ms inter-frame delay and one round takes about 0.65 s. Stretch it over several seconds and the radio silently stays on CE even though every write "succeeded".
+**Classic** keeps the 30 ms frame spacing, both USB sender passes and the final WLM command. Auto-FCC uses Classic only.
 
-**One apply sweeps several paths.** Which sender byte and command the radio accepts varies across aircraft, controller and phone. Each apply sends the profile as `0x82`, then as `0x02`, then the single-command WLM switch, and counts replies for each so the Log shows which one answered. Replies are matched to sent frames by sequence number, and the return code in each reply decides ok versus rejected. The verdict keys off the region commands (`06:72`, `09:27`, `07:30`, `06:8C`, `51:04`); a rejection from an unrelated target is logged but does not turn a working region switch into a warning.
+**New FW (beta)** uses the same 21 frames and two USB sender passes with 150 ms frame spacing, a 400 ms round delay and an 80 ms response window. It omits Classic’s extra commands and background repeat. A reply without a status byte is recorded separately, not as acceptance. Reconnecting manually starts a fresh session.
 
 ### Profile format
 

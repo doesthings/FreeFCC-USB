@@ -26,7 +26,7 @@ data class AppState(
     val message: String = "",
     val transportName: String = "",
     val isConnected: Boolean = false,
-    val isFccEnabled: Boolean = false,
+    val lastApply: UsbMode? = null,
     val isBusy: Boolean = false,
     val busyProgress: Float = 0f,
     val transportKind: String = "",
@@ -176,6 +176,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         update {
             copy(
                 status = "disconnected",
+                lastApply = null,
                 isConnected = false,
                 isBusy = false,
                 transportKind = "",
@@ -208,9 +209,10 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             log("Auto-FCC: connected")
             update { copy(status = "connected", isConnected = true, message = "Connected. Auto-applying FCC...") }
+            val link = transport ?: return
             delay(500)
-            if (!busy.compareAndSet(false, true)) return
-            try { runApply(auto = true) } finally { busy.set(false) }
+            if (transport !== link || !_state.value.autoFcc || !busy.compareAndSet(false, true)) return
+            try { runApply(link, UsbMode.CLASSIC, auto = true) } finally { busy.set(false) }
         }
     }
 
@@ -222,13 +224,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         runOnIO {
             if (connectInternal()) {
                 log("Connected")
-                update { copy(status = "connected", message = "Connected. Ready to apply FCC.", isConnected = true) }
-                // Reconnecting after a release: pick the repeat back up so the
-                // radio keeps getting re-applied.
-                if (_state.value.isFccEnabled) {
-                    log("Resuming FCC repeat")
-                    startFccRepeat()
-                }
+                update { copy(status = "connected", message = "Connected. Choose an FCC profile.", isConnected = true,
+                    lastApply = null, verdict = Verdict.NONE, verdictText = "") }
             } else if (transport == null) {
                 update { copy(status = "disconnected", message = "Controller not found. Close DJI Fly, plug into the TOP USB port, then tap Connect.", isConnected = false) }
                 log("Connection failed — no DJI USB accessory or device detected")
@@ -283,7 +280,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     if (!vcom.isRecognizedDji) {
                         log("Warning: device did not match DJI's vendor ID — this may not be the drone")
                     }
-                    log("Direct-to-drone mode — FCC will persist while DJI Fly stays connected via RC")
+                    log("Direct USB connection — Classic only")
                     return true
                 }
 
@@ -301,7 +298,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private fun attach(t: DumplTransport, kind: String) {
-        t.rxListener = { packet -> onPacket(packet) }
+        t.rxListener = { packet -> if (transport === t) onPacket(packet) }
         t.onClosed = { handleLinkLost(t, "USB link lost") }
         // Publish before starting the threads, so a link that dies at once is
         // still torn down by onClosed instead of being reported as connected.
@@ -339,29 +336,33 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     // ── Apply ────────────────────────────────────────────────────────────
 
-    fun enableFcc() {
-        if (!isControllerReachable()) return
+    fun enableFcc(mode: UsbMode = UsbMode.CLASSIC) {
+        val link = transport ?: return
+        if (!isControllerReachable() || autoPending.get()) return
+        if (mode == UsbMode.NEW_FW && (link !is AccessoryTransport || _state.value.autoFcc)) return
         if (!busy.compareAndSet(false, true)) return
         // The repeat thread must not fire mid-apply. A repeat pass already in
         // flight finishes first — runApply waits for sendLock.
         stopFccRepeat()
         runOnIO {
-            try { runApply(auto = false) } finally { busy.set(false) }
+            try { runApply(link, mode, auto = false) } finally { busy.set(false) }
         }
     }
 
-    private fun runApply(auto: Boolean) {
+    private fun runApply(t: DumplTransport, mode: UsbMode, auto: Boolean) {
+        if (transport !== t) return
+        val message = if (auto) "Auto-FCC: ${mode.label}" else "Sending ${mode.label} profile…"
         update {
             copy(
                 status = "applying", isBusy = true, busyProgress = 0f,
-                message = if (auto) "Auto-enabling FCC..." else "Enabling FCC mode...",
-                verdict = Verdict.NONE, verdictText = ""
+                message = message, lastApply = null, verdict = Verdict.NONE, verdictText = ""
             )
         }
-        log(if (auto) "Auto-FCC: applying" else "Enabling FCC mode...")
-        val t = transport
-        val result = applyFccInternal()
-        if (t == null || transport !== t) {
+        log(message)
+        val result = synchronized(sendLock) {
+            if (transport === t) applyLocked(t, mode) else null
+        }
+        if (transport !== t) {
             // Released or unplugged mid-apply: that path already set the state.
             log("Apply interrupted — the USB link went away")
             return
@@ -374,9 +375,9 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         val (verdict, text) = VerdictPolicy.judge(result)
         update {
             copy(
-                status = "fcc_enabled",
+                status = "apply_complete",
                 message = text,
-                isFccEnabled = true,
+                lastApply = mode,
                 isBusy = false,
                 busyProgress = 1f,
                 isConnected = true,
@@ -384,9 +385,13 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 verdictText = text
             )
         }
-        log("FCC commands sent — $text")
-        log("Repeating every few seconds while connected")
-        startFccRepeat()
+        log("${mode.label} — $text")
+        if (mode.repeatAllowed && verdict != Verdict.ERROR && transport === t) {
+            log("Repeating every few seconds while connected")
+            startFccRepeat(t)
+        } else {
+            log("No background repeat")
+        }
     }
 
     /**
@@ -394,12 +399,13 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * sending it before every FLYCONTROLLER frame, each with its own settle
      * delay, stretched the burst far past the service-mode window.
      */
-    private fun sendAssistantUnlock(t: DumplTransport, sender: Int) {
+    private fun sendAssistantUnlock(t: DumplTransport, sender: Int): Boolean {
         val unlock = DumplBuilder().buildFrame(
             DumplFrame(sender, 0x40, 0x03, 0xDF, 0x03, byteArrayOf(0x01, 0x00, 0x00, 0x00))
         )
-        t.send(unlock)
+        val sent = t.send(unlock)
         sleepFully(60)
+        return sent
     }
 
     /**
@@ -411,52 +417,35 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * the aircraft in service mode. An interrupt is remembered and re-raised
      * once the pass is done, and the spacing is kept the whole way through.
      *
-     * Returns true if any frame reached the transport.
+     * Count failed submissions, but still finish the current round on a live link.
      */
     private fun sendPass(
         t: DumplTransport,
         profile: ProfileLoader.Profile,
         sender: Int,
+        mode: UsbMode,
         onFrameSent: ((ByteArray) -> Unit)? = null
-    ): Boolean {
-        var anyWrite = false
-        sendAssistantUnlock(t, sender)
+    ): Int {
+        var failures = 0
+        if (mode == UsbMode.CLASSIC && !sendAssistantUnlock(t, sender)) failures++
         for (round in 0 until profile.rounds) {
             for (def in profile.frameDefs) {
+                if (!t.isOpen) return failures + 1
                 val frame = ProfileLoader.buildFrame(def, sender, profile.cmdType)
                 onFrameSent?.invoke(frame)
-                if (t.send(frame)) anyWrite = true
+                if (!t.send(frame)) failures++
                 sleepFully(profile.interFrameDelay)
             }
+            if (transport !== t) break
             sleepFully(profile.interRoundDelay)
         }
-        return anyWrite
+        return failures
     }
 
-    /**
-     * Applies FCC by sweeping every command path that has been confirmed
-     * working in the field, because none of them works everywhere:
-     *
-     * - profile @ 0x82 — the sender byte from the capture.
-     * - profile @ 0x02 — network 0, the sender bootstrap and keepalive use.
-     *   Reported working on Lito X1 + RC-N3.
-     * - WLM 0x51/0x04 — the single-command radio switch.
-     *
-     * Each pass is independent, so a pass that the hardware ignores costs
-     * nothing but its own runtime. Replies are matched to the exact frames
-     * sent (by sequence number) and logged per pass, which is what tells us
-     * — and anyone filing a report — which path this particular drone / RC /
-     * phone / DJI Fly combination actually answers on, and whether it said yes.
-     *
-     * Returns null if nothing could be written at all.
-     */
-    private fun applyFccInternal(): ApplyCounts? = synchronized(sendLock) { applyLocked() }
-
-    private fun applyLocked(): ApplyCounts? {
-        val t = transport ?: return null
-
+    /** Both USB senders are retained. New FW sends only the profile, without Classic extras. */
+    private fun applyLocked(t: DumplTransport, mode: UsbMode): ApplyCounts? {
         val profile = try {
-            ProfileLoader.load(app, "fcc.json")
+            mode.profile(ProfileLoader.load(app, "fcc.json"))
         } catch (e: Exception) {
             log("Failed to load FCC profile: ${e.message}")
             return null
@@ -467,9 +456,10 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             Pass("profile@%02X".format(SENDER_NET0), SENDER_NET0)
         )
 
-        val totalSends = passes.size * profile.rounds * profile.frameDefs.size + 1
+        val classic = mode == UsbMode.CLASSIC
+        val totalSends = passes.size * profile.rounds * profile.frameDefs.size + if (classic) 1 else 0
         var sent = 0
-        var anyWrite = false
+        var failedWrites = 0
         var bestSender = SENDER_CAPTURE
         var bestOk = -1
         var replies = 0
@@ -480,18 +470,18 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         var radioRejected = 0
         val acceptedRadioKeys = LinkedHashSet<Int>()
 
-        log("Sweeping ${passes.size} paths x ${profile.rounds} rounds @ ${profile.interFrameDelay}ms/frame")
+        log("${mode.label}: ${passes.size} USB paths × ${profile.rounds} rounds, " +
+            "${profile.interFrameDelay}ms/frame, ${profile.interRoundDelay}ms/round, ${profile.readWindowMs}ms reply window")
 
-        for (pass in passes) {
-            replyWatch.arm()
-            val wrote = sendPass(t, profile, pass.sender) { frame ->
-                replyWatch.expect(frame)
-                sent++
-                _state.update { it.copy(busyProgress = sent.toFloat() / totalSends) }
-            }
-            if (wrote) anyWrite = true
+        fun track(frame: ByteArray) {
+            replyWatch.expect(frame)
+            sent++
+            _state.update { it.copy(busyProgress = sent.toFloat() / totalSends) }
+        }
+
+        fun collect(label: String): ReplyWatch.Summary {
             val s = replyWatch.collect(profile.readWindowMs)
-            log("${pass.label}: ${s.describe()}")
+            log("$label: ${s.describe()}")
             replies += s.exact; ok += s.ok; rejected += s.rejected; looseOnly += s.looseOnly
             val passAccepted = s.acceptedKeys.filter { it in VerdictPolicy.RADIO_KEYS }
             val passRejected = s.rejectedKeys.filter { it in VerdictPolicy.RADIO_KEYS }
@@ -499,11 +489,19 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             radioRejected += passRejected.size
             acceptedRadioKeys += passAccepted
             if (passAccepted.isNotEmpty()) {
-                log("${pass.label}: radio region accepted — ${passAccepted.sorted().joinToString { VerdictPolicy.name(it) }}")
+                log("$label: radio region accepted — ${passAccepted.sorted().joinToString { VerdictPolicy.name(it) }}")
             }
             if (passRejected.isNotEmpty()) {
-                log("${pass.label}: radio region rejected — ${passRejected.sorted().joinToString { VerdictPolicy.name(it) }}")
+                log("$label: radio region rejected — ${passRejected.sorted().joinToString { VerdictPolicy.name(it) }}")
             }
+            return s
+        }
+
+        for (pass in passes) {
+            if (transport !== t || !t.isOpen) return null
+            replyWatch.arm()
+            failedWrites += sendPass(t, profile, pass.sender, mode, ::track)
+            val s = collect(pass.label)
             // Prefer the path the aircraft said yes to; fall back to any reply.
             val score = if (s.exact > 0) s.ok * 1000 + s.exact else s.looseOnly
             if (score > bestOk) {
@@ -512,32 +510,16 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             }
         }
 
-        // WLM radio switch last, so it can never delay service-mode entry for
-        // the profile passes the way it did when it ran first with a 1.3s wait.
-        replyWatch.arm()
-        val wlm = DumplBuilder().buildFrame(DumplFrame(SENDER_WLM, 0x40, 0x51, 0x04, 0xEE, ByteArray(0)))
-        replyWatch.expect(wlm)
-        if (t.send(wlm)) anyWrite = true
-        sent++
-        _state.update { it.copy(busyProgress = sent.toFloat() / totalSends) }
-        val w = replyWatch.collect(profile.readWindowMs)
-        log("WLM 0x51/04: ${w.describe()}")
-        replies += w.exact; ok += w.ok; rejected += w.rejected; looseOnly += w.looseOnly
-        val wlmAccepted = w.acceptedKeys.filter { it in VerdictPolicy.RADIO_KEYS }
-        val wlmRejected = w.rejectedKeys.filter { it in VerdictPolicy.RADIO_KEYS }
-        radioOk += wlmAccepted.size
-        radioRejected += wlmRejected.size
-        acceptedRadioKeys += wlmAccepted
-        if (wlmAccepted.isNotEmpty()) {
-            log("WLM: radio region accepted — ${wlmAccepted.sorted().joinToString { VerdictPolicy.name(it) }}")
+        if (classic && transport === t && t.isOpen) {
+            replyWatch.arm()
+            val wlm = DumplBuilder().buildFrame(DumplFrame(SENDER_WLM, 0x40, 0x51, 0x04, 0xEE, ByteArray(0)))
+            track(wlm)
+            if (!t.send(wlm)) failedWrites++
+            collect("WLM 0x51/04")
+            preferredSender = bestSender
+            if (bestOk > 0) log("Best path: sender %02X".format(bestSender))
         }
-
-        preferredSender = bestSender
-        if (bestOk > 0) {
-            log("Best path: sender %02X — repeat will use it".format(bestSender))
-        }
-        if (!anyWrite) return null
-        return ApplyCounts(replies, ok, rejected, looseOnly, radioOk, radioRejected, acceptedRadioKeys)
+        return ApplyCounts(replies, ok, rejected, looseOnly, radioOk, radioRejected, acceptedRadioKeys, failedWrites)
     }
 
     /**
@@ -573,21 +555,20 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * GPS lock. Re-applying is the known remedy for both, so this does it
      * automatically for as long as the app holds the USB.
      */
-    private fun startFccRepeat() {
+    private fun startFccRepeat(t: DumplTransport) {
         stopFccRepeat()
-        val t = transport ?: return
         fccRepeatThread = Thread({
             val profile = try {
                 ProfileLoader.load(app, "fcc.json")
             } catch (_: Exception) { return@Thread }
 
-            while (_state.value.isFccEnabled && transport === t && t.isOpen) {
+            while (_state.value.lastApply == UsbMode.CLASSIC && transport === t && t.isOpen) {
                 try { Thread.sleep(profile.repeatIntervalMs) } catch (_: InterruptedException) { break }
-                if (!_state.value.isFccEnabled || transport !== t || Thread.currentThread().isInterrupted) break
+                if (_state.value.lastApply != UsbMode.CLASSIC || transport !== t || Thread.currentThread().isInterrupted) break
 
                 synchronized(sendLock) {
                     if (Thread.currentThread().isInterrupted) return@synchronized
-                    sendPass(t, profile, preferredSender)
+                    sendPass(t, profile, preferredSender, UsbMode.CLASSIC)
                     if (Thread.currentThread().isInterrupted) return@synchronized
                     // Same shape as apply: WLM last.
                     val wlm = DumplBuilder().buildFrame(
@@ -673,8 +654,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 return
             }
             if (ok) {
-                update { copy(status = "connected", message = "CE mode restored", isFccEnabled = false, isBusy = false, verdict = Verdict.NONE, verdictText = "") }
-                log("CE mode restored")
+                update { copy(status = "connected", message = "CE restore sent", lastApply = null, isBusy = false, verdict = Verdict.NONE, verdictText = "") }
+                log("CE restore sent")
             } else {
                 update { copy(status = "connected", message = "CE restore failed", isBusy = false) }
                 log("CE restore failed")
@@ -711,7 +692,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         appendLine("Phone: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
         appendLine("Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), build ${Build.DISPLAY}")
         appendLine("Link: ${transport?.details ?: s.transportName.ifEmpty { "not connected" }}")
-        appendLine("State: ${s.status}, FCC applied=${s.isFccEnabled}, Auto-FCC=${s.autoFcc}")
+        appendLine("State: ${s.status}, last attempt=${s.lastApply?.label ?: "none"}, Auto-FCC=${s.autoFcc}")
         if (s.verdictText.isNotEmpty()) appendLine("Verdict: ${s.verdict} — ${s.verdictText}")
         appendLine()
         appendLine("── Log (oldest first) ──")

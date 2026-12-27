@@ -206,6 +206,19 @@ class DumplBuilderTest {
     }
 
     @Test
+    fun `new firmware changes pacing without changing legacy frames or repeating`() {
+        val original = ProfileLoader.Profile(130, 32, 2, 30, 100, 50, 8000,
+            listOf(ProfileLoader.FrameDef(6, 114, 6, byteArrayOf(1))))
+        val newFw = UsbMode.NEW_FW.profile(original)
+        assertEquals(listOf(150L, 400L, 80L),
+            listOf(newFw.interFrameDelay, newFw.interRoundDelay, newFw.readWindowMs.toLong()))
+        assertEquals(original.copy(interFrameDelay = 150, interRoundDelay = 400, readWindowMs = 80), newFw)
+        assertEquals(30L, UsbMode.CLASSIC.profile(original).interFrameDelay)
+        assertTrue(!UsbMode.NEW_FW.repeatAllowed)
+        assertTrue(UsbMode.CLASSIC.repeatAllowed)
+    }
+
+    @Test
     fun `every fcc profile frame builds to a valid frame on both sender bytes`() {
         val frames = profileFrames(assetText("fcc.json"))
         val cmdType = intField(assetText("fcc.json"), "cmd_type")

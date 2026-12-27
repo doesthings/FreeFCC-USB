@@ -8,7 +8,8 @@ internal data class ApplyCounts(
     val looseOnly: Int,
     val radioOk: Int,
     val radioRejected: Int,
-    val acceptedRadioKeys: Set<Int>
+    val acceptedRadioKeys: Set<Int>,
+    val failedWrites: Int = 0
 )
 
 /**
@@ -51,11 +52,20 @@ internal object VerdictPolicy {
             .sorted()
             .joinToString(", ") { name(it) }
         return when {
+            c.failedWrites > 0 ->
+                Verdict.ERROR to "Incomplete USB transfer: ${c.failedWrites} failed writes. Region unconfirmed."
+
             c.replies == 0 && c.looseOnly == 0 ->
                 Verdict.WARN to "Frames were written, but the aircraft sent no replies. Check the drone is powered and linked, then open DJI Fly → Transmission."
 
             c.replies == 0 ->
                 Verdict.WARN to "Replies came back but could not be matched to the frames sent. Check DJI Fly → Transmission."
+
+            c.radioOk > 0 && c.radioRejected > 0 ->
+                Verdict.WARN to "Mixed radio replies: $acceptedRadio accepted, but a radio command was also rejected. Region unconfirmed. Check Transmission."
+
+            c.ok + c.rejected == 0 ->
+                Verdict.WARN to "Replies contained no status code. Region unconfirmed."
 
             c.radioOk > 0 -> {
                 val extra = if (c.rejected > 0) {
@@ -69,14 +79,14 @@ internal object VerdictPolicy {
             c.radioRejected > 0 ->
                 Verdict.WARN to "The radio region commands were rejected; ${c.ok} other command(s) were accepted. This firmware may block the change."
 
-            c.rejected > 0 && c.ok == 0 ->
+            c.rejected == c.replies ->
                 Verdict.ERROR to "The aircraft rejected every command (${c.rejected} rejections). This firmware may block the change."
 
             c.rejected > 0 ->
-                Verdict.WARN to "${c.ok} accepted, ${c.rejected} rejected; none of the radio region commands answered. Check DJI Fly → Transmission."
+                Verdict.WARN to "${c.ok} accepted, ${c.rejected} rejected; none of the radio region commands returned a status. Check Transmission."
 
             else ->
-                Verdict.WARN to "${c.ok} accepted; none of the radio region commands answered. Check DJI Fly → Transmission."
+                Verdict.WARN to "${c.ok} accepted; none of the radio region commands returned a status. Check Transmission."
         }
     }
 }

@@ -17,8 +17,25 @@ class VerdictPolicyTest {
     ) = ApplyCounts(replies, ok, rejected, looseOnly, radioOk, radioRejected, acceptedRadioKeys)
 
     @Test
+    fun `mixed radio acknowledgements from Neo 2 are not success`() {
+        val (verdict, text) = VerdictPolicy.judge(
+            counts(replies = 15, ok = 9, rejected = 6, radioOk = 2, radioRejected = 1,
+                acceptedRadioKeys = setOf(0x0672, 0x0927))
+        )
+        assertEquals(Verdict.WARN, verdict)
+        assertTrue(text.contains("06:72"))
+        assertTrue(text.contains("09:27"))
+        assertTrue(text.contains("unconfirmed"))
+    }
+
+    @Test
+    fun `a partial USB write takes precedence over accepted replies`() {
+        val result = counts(radioOk = 1, acceptedRadioKeys = setOf(0x0672)).copy(failedWrites = 1)
+        assertEquals(Verdict.ERROR, VerdictPolicy.judge(result).first)
+    }
+
+    @Test
     fun `radio frame accepted with unrelated rejects is OK`() {
-        // The NEO 2 report: 06:72 and 09:27 accepted, other targets rejected.
         val (verdict, text) = VerdictPolicy.judge(
             counts(
                 replies = 17, ok = 7, rejected = 10,

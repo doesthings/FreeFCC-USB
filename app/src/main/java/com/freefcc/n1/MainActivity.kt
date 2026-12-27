@@ -239,13 +239,7 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                     ProgressDisplay(state.busyProgress, state.message)
                 }
                 state.status == "released" -> {
-                    BodyText(
-                        "USB released. Open DJI Fly and check Transmission — it should " +
-                        "read FCC.\n\nIf it reads CE, come back, reconnect and apply again. " +
-                        "Some drones also drop to CE the moment they set the home point on " +
-                        "GPS lock, so it can need a second pass once you're outside.",
-                        Green
-                    )
+                    BodyText("USB released. Check Transmission after reconnecting. A command reply cannot confirm the active region.")
                     Spacer(Modifier.height(20.dp))
                     GlowButton("Open DJI Fly", Green) {
                         if (!Launchers.openDjiApp(context)) {
@@ -267,21 +261,20 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                     Spacer(Modifier.height(20.dp))
                     GlowButton("Connect", Cyan, enabled = state.status != "connecting") { viewModel.connect() }
                 }
-                state.isFccEnabled -> {
+                state.lastApply != null -> {
                     if (state.verdictText.isNotEmpty()) {
                         VerdictLine(state.verdict, state.verdictText)
                         Spacer(Modifier.height(16.dp))
                     }
-                    BodyText(
-                        "Re-sending every few seconds to hold it.\n\n" +
-                        "DJI Fly can't use the controller while this app holds the USB — " +
-                        "tap Release to hand the port back without unplugging the cable.",
-                        Green
-                    )
+                    if (state.lastApply.repeatAllowed && state.verdict != Verdict.ERROR) {
+                        BodyText("Classic repeats while connected. Release USB to stop repeating and hand back the port.")
+                    } else {
+                        BodyText("No automatic repeats. Release USB to hand back the port, then check Transmission.")
+                    }
                     Spacer(Modifier.height(20.dp))
                     GlowButton("Release USB for DJI Fly", Green) { viewModel.releaseUsb() }
                     Spacer(Modifier.height(12.dp))
-                    GlowButton("Re-Apply FCC", Cyan, filled = false) { viewModel.enableFcc() }
+                    GlowButton("Apply Classic", Cyan, filled = false) { viewModel.enableFcc() }
                     Spacer(Modifier.height(12.dp))
                     GlowButton("Stop FCC Mode", Red, filled = false) { viewModel.disableFcc() }
                 }
@@ -293,7 +286,26 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                         BodyText("Tap the button below to enable FCC mode.")
                         Spacer(Modifier.height(20.dp))
                     }
-                    GlowButton("Enable FCC Mode", Cyan) { viewModel.enableFcc() }
+                    GlowButton("Enable FCC Mode · Classic", Cyan) { viewModel.enableFcc() }
+                    Spacer(Modifier.height(12.dp))
+                    GlowButton("Release USB", Cyan, filled = false) { viewModel.releaseUsb() }
+                }
+            }
+        }
+
+        if (state.transportKind != "USB-VCOM" && !state.isBusy) {
+            Spacer(Modifier.height(16.dp))
+            GlowCard {
+                Text("New FW · Beta", color = Amber, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                Spacer(Modifier.height(8.dp))
+                BodyText("For controllers that stopped working after an update. Uses slower timing, once, without background repeats.")
+                Spacer(Modifier.height(12.dp))
+                when {
+                    state.autoFcc -> BodyText("Turn off Auto-FCC before testing New FW.")
+                    state.isConnected -> GlowButton("Apply New FW", Amber, filled = false) {
+                        viewModel.enableFcc(UsbMode.NEW_FW)
+                    }
+                    else -> BodyText("Connect through the controller’s top USB port to try it.")
                 }
             }
         }
@@ -310,7 +322,7 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                     Text("Auto-FCC", color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "Automatically connect and enable FCC when the app opens.",
+                        "Automatically connect and apply Classic. Never selects New FW.",
                         color = TextGray, fontSize = 12.sp, lineHeight = 17.sp
                     )
                 }
@@ -660,7 +672,8 @@ private fun ConnectionPill(state: AppState) {
 
 @Composable
 private fun ModeBadge(state: AppState) {
-    val active = state.isFccEnabled
+    val mode = state.lastApply
+    val active = mode != null && state.verdict == Verdict.OK
     val bgBrush = if (active) {
         Brush.horizontalGradient(listOf(Color(0xFF0A2540), Color(0xFF0E3050), Color(0xFF0A2540)))
     } else {
@@ -688,20 +701,20 @@ private fun ModeBadge(state: AppState) {
             .padding(horizontal = 24.dp, vertical = 18.dp)
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text("MODE", color = TextDim, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 2.sp)
+            Text("USB PROFILE", color = TextDim, fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = 2.sp)
             Spacer(Modifier.height(4.dp))
             Text(
-                if (active) "FCC" else "CE",
+                mode?.label ?: "FreeFCC",
                 color = if (active) Green else TextWhite,
                 fontSize = 30.sp, fontWeight = FontWeight.Black
             )
             Spacer(Modifier.height(4.dp))
             Text(
                 when {
-                    !active -> "Default region"
-                    state.verdict == Verdict.OK -> "Accepted — confirm in DJI Fly"
-                    state.verdict == Verdict.ERROR -> "Sent, not confirmed"
-                    else -> "Sent — confirm in DJI Fly"
+                    mode == null -> "Region not measured"
+                    state.verdict == Verdict.OK -> "Acknowledged · check Transmission"
+                    state.verdict == Verdict.ERROR -> "Failed · check Log"
+                    else -> "Region unconfirmed"
                 },
                 color = if (active) Green.copy(0.7f) else TextGray,
                 fontSize = 12.sp

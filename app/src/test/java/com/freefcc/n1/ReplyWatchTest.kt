@@ -29,13 +29,25 @@ class ReplyWatchTest {
         assertNotNull(w.offer(reply(202, 0x03, 0xF9, null)))
         val s = w.collect(0)
         assertEquals(3, s.exact)
-        assertEquals(2, s.ok)
+        assertEquals(1, s.ok)
         assertEquals(1, s.rejected)
         assertEquals(setOf(0x03, 0x09), s.responders)
         assertEquals(mapOf(0xE0 to 1), s.rejectCodes)
-        assertEquals(setOf((0x06 shl 8) or 0x72, (0x03 shl 8) or 0xF9), s.acceptedKeys)
+        assertEquals(setOf((0x06 shl 8) or 0x72), s.acceptedKeys)
         assertEquals(setOf((0x09 shl 8) or 0x27), s.rejectedKeys)
-        assertTrue(s.describe().startsWith("3 replies (2 ok, 1 rejected)"))
+        assertTrue(s.describe().startsWith("3 replies (1 ok, 1 rejected, 1 without status)"))
+    }
+
+    @Test
+    fun `empty radio response is not an acknowledgement`() {
+        val watch = ReplyWatch()
+        watch.arm()
+        watch.expect(request(42, 6, 0x72))
+        watch.offer(reply(42, 6, 0x72, null))
+        val result = watch.collect(0)
+        assertTrue(result.acceptedKeys.isEmpty())
+        assertTrue(result.rejectedKeys.isEmpty())
+        assertEquals(1, result.exact)
     }
 
     @Test

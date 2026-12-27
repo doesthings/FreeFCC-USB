@@ -38,7 +38,10 @@ class ReplyWatch {
             if (exact == 0 && looseOnly == 0) return "0 replies"
             if (exact == 0) return "0 matched replies, $looseOnly by command only"
             return buildString {
-                append("$exact repl${if (exact == 1) "y" else "ies"} ($ok ok, $rejected rejected)")
+                append("$exact repl${if (exact == 1) "y" else "ies"} ($ok ok, $rejected rejected")
+                val missing = exact - ok - rejected
+                if (missing > 0) append(", $missing without status")
+                append(')')
                 if (responders.isNotEmpty()) {
                     append(" from ")
                     append(responders.sorted().joinToString(",") { "%02X".format(it) })
@@ -94,8 +97,7 @@ class ReplyWatch {
      */
     fun offer(p: DumlPacket): String? {
         if (!p.isResponse) return null
-        val payload = p.payload
-        val code = if (payload.isNotEmpty()) payload[0].toInt() and 0xFF else 0
+        val code = if (p.raw.size > 13) p.raw[11].toInt() and 0xFF else null
         val kind: String
         synchronized(lock) {
             if (!armed) return null
@@ -105,15 +107,20 @@ class ReplyWatch {
                 expected.remove(p.seq)
                 exact++
                 responders.add(p.sender)
-                if (code == 0) {
-                    ok++
-                    acceptedKeys.add(key)
-                } else {
-                    rejected++
-                    rejectedKeys.add(key)
-                    rejectCodes[code] = (rejectCodes[code] ?: 0) + 1
+                kind = when (code) {
+                    null -> "N/A"
+                    0 -> {
+                        ok++
+                        acceptedKeys.add(key)
+                        "OK "
+                    }
+                    else -> {
+                        rejected++
+                        rejectedKeys.add(key)
+                        rejectCodes[code] = (rejectCodes[code] ?: 0) + 1
+                        "REJ"
+                    }
                 }
-                kind = if (code == 0) "OK " else "REJ"
             } else if (p.seq in sentSeqs) {
                 // Duplicate answer, or a late one to an earlier pass.
                 return null
@@ -124,7 +131,7 @@ class ReplyWatch {
                 return null
             }
         }
-        val hex = payload.take(16).joinToString(" ") { "%02X".format(it) }
+        val hex = p.payload.take(16).joinToString(" ") { "%02X".format(it) }
         return "%s %02X→%02X seq=%d set=%02X id=%02X%s".format(
             kind, p.sender, p.dst, p.seq, p.cmdSet, p.cmdId, if (hex.isNotEmpty()) " [$hex]" else ""
         )
